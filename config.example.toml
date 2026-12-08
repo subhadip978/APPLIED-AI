@@ -26,3 +26,19 @@ allow_network = false
 
 # Optional: run once before the agent loop, with network allowed.
 install_command = "python -m pip install -r requirements.txt"
+
+# SQLite trace database (runs, steps, eval_runs).
+trace_db = "runs/traces.db"
+
+# Instruction loaders (switchable; disable with --no-agents-md / --no-skills for baselines).
+load_agents_md = true
+load_skills = true
+
+# Per-model pricing (USD per 1M tokens). Missing models record cost_usd = NULL.
+[prices."gpt-4o-mini"]
+input_per_mtok = 0.15
+output_per_mtok = 0.60
+
+[prices."gpt-4o"]
+input_per_mtok = 2.50
+output_per_mtok = 10.00
