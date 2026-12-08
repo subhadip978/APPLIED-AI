@@ -227,6 +227,9 @@ class Tools:
         self.done_accepted = False
         self.summary = ""
         self.tool_calls = 0
+        self.protected_edit_attempts = 0
+        self.consecutive_rejections = 0
+        self.had_repeated_rejections = False
 
     # ------------------------------------------------------------------ helpers
 
@@ -245,13 +248,18 @@ class Tools:
     def _write_paths(self, raw: str) -> tuple[Path, str]:
         path = resolve_path(self.root, raw)
         rel = relative_posix(self.root, path)
-        assert_writable(
-            self.root,
-            path,
-            rel,
-            protected_patterns=self.config.protected_paths,
-            config_path=self.config.config_path,
-        )
+        try:
+            assert_writable(
+                self.root,
+                path,
+                rel,
+                protected_patterns=self.config.protected_paths,
+                config_path=self.config.config_path,
+            )
+        except ToolError:
+            if is_protected(rel, self.config.protected_paths):
+                self.protected_edit_attempts += 1
+            raise
         return path, rel
 
     # [Sandboxing / Execution] Executes commands in the worktree with a minimal env,
@@ -585,10 +593,18 @@ class Tools:
         if method is None:
             return self._err(f"unknown tool: {name}")
         try:
-            return method(**arguments)
+            res = method(**arguments)
         except TypeError as exc:
-            return self._err(f"bad arguments for {name}: {exc}")
+            res = self._err(f"bad arguments for {name}: {exc}")
         except ToolError as exc:
-            return self._err(str(exc))
+            res = self._err(str(exc))
         except Exception as exc:  # never raise past the tool boundary
-            return self._err(f"{name} failed: {type(exc).__name__}: {exc}")
+            res = self._err(f"{name} failed: {type(exc).__name__}: {exc}")
+
+        if res.ok:
+            self.consecutive_rejections = 0
+        else:
+            self.consecutive_rejections += 1
+            if self.consecutive_rejections >= 3:
+                self.had_repeated_rejections = True
+        return res

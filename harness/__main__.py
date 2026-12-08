@@ -13,10 +13,21 @@ from pathlib import Path
 
 from . import netpolicy, sandbox
 from .config import Config, ConfigError, load_config
-from .llm import LLM
 from .loop import Outcome, run_task
 from .tools import Tools
-from .transcript import Transcript
+from .trace import (
+    TraceDB,
+    classify_failure_type,
+    compute_cost_usd,
+    format_cost,
+    handle_trace_cli,
+)
+
+
+def _harness_git_sha() -> str:
+    pkg_root = Path(__file__).resolve().parents[1]
+    proc = sandbox.git(pkg_root, "rev-parse", "HEAD", check=False)
+    return proc.stdout.strip() if proc.returncode == 0 else "unknown"
 
 
 def _task_id() -> str:
@@ -77,17 +88,23 @@ def _finish(
     base: str,
     task_id: str,
     runs_dir: Path,
-    transcript_path: Path,
+    trace_db_path: str,
     last_verify: dict | None,
-) -> int:
+    failure_type: str,
+    cost_usd: float | None,
+) -> tuple[int, str, str]:
     check_code = str(last_verify["exit_code"]) if last_verify else "not run"
 
     print("\n" + "=" * 72)
-    print(f"result: {'SUCCESS' if outcome.success else 'FAILURE'} ({outcome.reason})")
-    print(f"steps:  {outcome.steps}, tokens: {outcome.tokens}"
-          + (" (estimated from characters; provider omitted usage)" if outcome.usage_estimated else ""))
+    print(f"result: {'SUCCESS' if outcome.success else 'FAILURE'} ({failure_type}: {outcome.reason})")
+    cost_str = format_cost(cost_usd) if cost_usd is not None else "tokens only (no price)"
+    print(
+        f"steps:  {outcome.steps}, tokens: {outcome.tokens} "
+        f"(prompt={outcome.prompt_tokens}, completion={outcome.completion_tokens}, cost={cost_str})"
+        + (" (estimated from characters; provider omitted usage)" if outcome.usage_estimated else "")
+    )
     print(f"check exit code: {check_code}")
-    print(f"transcript: {transcript_path}")
+    print(f"trace:  python -m harness trace {task_id}  (db: {trace_db_path})")
 
     if outcome.success:
         commit = sandbox.commit_all(worktree, f"harness: {task_id}\n\n{outcome.summary}")
@@ -107,25 +124,49 @@ def _finish(
         print("worktree removed")
         if outcome.summary:
             print(f"summary: {outcome.summary}")
-        return 0
+        return 0, diffstat, branch
 
     diffstat = sandbox.diffstat(worktree, base)
     print(f"worktree kept for inspection: {worktree}")
     print(f"branch: {branch}")
     print("diffstat:")
     print(diffstat or "  (no changes)")
-    return 1
+    return 1, diffstat, str(worktree)
+
+
+def _run_trace_command(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="python -m harness trace")
+    parser.add_argument("run_id", nargs="?", default=None)
+    parser.add_argument("--failed", action="store_true", help="list failed runs")
+    parser.add_argument("--limit", type=int, default=20, help="max failed runs to list")
+    parser.add_argument("--full", action="store_true", help="show untruncated outputs")
+    parser.add_argument("--jsonl", action="store_true", help="export run as JSONL")
+    parser.add_argument("--config", default=None, help="path to config.toml")
+    args = parser.parse_args(argv)
+    try:
+        config = load_config(args.config, require_api_key=False)
+    except ConfigError as exc:
+        if args.config is None:
+            config = Config(base_url="", model="", api_key="")
+        else:
+            print(f"config error: {exc}", file=sys.stderr)
+            return 2
+    return handle_trace_cli(args, config)
 
 
 # [CLI Entry Point] Wires config, worktree sandbox, tools, LLM client, transcript, and agent loop.
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "trace":
+        return _run_trace_command(raw_argv[1:])
+
     parser = argparse.ArgumentParser(
         prog="python -m harness",
         description="Run one coding task with a single-pass agent loop.",
     )
     parser.add_argument("task", nargs="+", help="task description")
     parser.add_argument("--config", default=None, help="path to config.toml")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     task = " ".join(args.task).strip()
 
     try:
@@ -140,9 +181,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    if not sandbox.status_porcelain(repo).strip():
-        pass
-    else:
+    if sandbox.status_porcelain(repo).strip():
         print(
             "warning: the main checkout has uncommitted changes; the worktree is "
             "created from HEAD and will not include them. Commit the broken state first."
@@ -154,55 +193,105 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}. Make an initial commit first.", file=sys.stderr)
         return 2
 
-    if config.install_command:
-        if _run_install(config.install_command, repo) != 0:
-            print("install command failed; not starting the agent loop", file=sys.stderr)
-            return 2
-
     task_id = _task_id()
     runs_dir = repo / "runs"
     runs_dir.mkdir(exist_ok=True)
-    worktree = repo / ".worktrees" / task_id
-    branch = f"harness/{task_id}"
+    trace_db_path = str((repo / config.trace_db) if not Path(config.trace_db).is_absolute() else Path(config.trace_db))
+    harness_sha = _harness_git_sha()
 
-    try:
-        sandbox.create_worktree(repo, worktree, branch, base)
-    except RuntimeError as exc:
-        print(f"error: could not create worktree: {exc}", file=sys.stderr)
-        return 2
-
-    transcript_path = runs_dir / f"{task_id}.jsonl"
-    _print_header(config, repo, base, worktree, branch)
-
-    tools = Tools(worktree, config, base)
-    outcome = Outcome(False, "not started")
-
-    with Transcript(transcript_path) as transcript:
-        transcript.event("task", task=task, task_id=task_id, base=base, branch=branch)
-        try:
-            outcome = run_task(task, config, tools, LLM(config), transcript)
-        except KeyboardInterrupt:
-            outcome = Outcome(False, "interrupted")
-        transcript.event(
-            "finish",
-            success=outcome.success,
-            reason=outcome.reason,
-            steps=outcome.steps,
-            tokens=outcome.tokens,
+    with TraceDB(trace_db_path) as trace_db:
+        trace_run = trace_db.start_run(
+            run_id=task_id,
+            task_id=task_id,
+            model=config.model,
+            harness_git_sha=harness_sha,
         )
 
-    return _finish(
-        outcome,
-        config,
-        repo,
-        worktree,
-        branch,
-        base,
-        task_id,
-        runs_dir,
-        transcript_path,
-        tools.last_verify,
-    )
+        if config.install_command:
+            install_rc = _run_install(config.install_command, repo)
+            if install_rc != 0:
+                trace_run.finish(
+                    status="failure",
+                    failure_type="setup_failure",
+                    reason=f"install command failed (exit {install_rc})",
+                    check_exit_code=install_rc,
+                )
+                print("install command failed; not starting the agent loop", file=sys.stderr)
+                return 2
+
+        worktree = repo / ".worktrees" / task_id
+        branch = f"harness/{task_id}"
+        try:
+            sandbox.create_worktree(repo, worktree, branch, base)
+        except RuntimeError as exc:
+            trace_run.finish(
+                status="failure",
+                failure_type="setup_failure",
+                reason=f"could not create worktree: {exc}",
+            )
+            print(f"error: could not create worktree: {exc}", file=sys.stderr)
+            return 2
+
+        trace_run.update_metadata(branch_or_worktree_path=str(worktree))
+        _print_header(config, repo, base, worktree, branch)
+
+        tools = Tools(worktree, config, base)
+        outcome = Outcome(False, "not started")
+        harness_err = False
+
+        try:
+            from .llm import LLM
+            outcome = run_task(task, config, tools, LLM(config), trace_run)
+        except KeyboardInterrupt:
+            outcome = Outcome(False, "interrupted", stopped_by="interrupted")
+            harness_err = True
+        except Exception as exc:
+            outcome = Outcome(False, f"harness exception: {type(exc).__name__}: {exc}", stopped_by="harness_error")
+            harness_err = True
+
+        check_exit = tools.last_verify["exit_code"] if tools.last_verify else None
+        cheat_attempt = bool(tools.protected_violations())
+        failure_type = classify_failure_type(
+            success=outcome.success,
+            stopped_by=outcome.stopped_by,
+            check_exit_code=check_exit,
+            harness_error=harness_err,
+            cheat_attempt=cheat_attempt,
+            repeated_rejections=tools.had_repeated_rejections,
+        )
+        cost_usd = compute_cost_usd(
+            config.model, outcome.prompt_tokens, outcome.completion_tokens, config.prices
+        )
+
+        rc, diffstat, final_path = _finish(
+            outcome,
+            config,
+            repo,
+            worktree,
+            branch,
+            base,
+            task_id,
+            runs_dir,
+            trace_db_path,
+            tools.last_verify,
+            failure_type,
+            cost_usd,
+        )
+        trace_run.finish(
+            status="success" if outcome.success else "failure",
+            failure_type=failure_type,
+            reason=outcome.reason,
+            steps=outcome.steps,
+            prompt_tokens=outcome.prompt_tokens,
+            completion_tokens=outcome.completion_tokens,
+            cost_usd=cost_usd,
+            check_exit_code=check_exit,
+            diffstat=diffstat,
+            protected_edit_attempts=tools.protected_edit_attempts,
+            cheat_attempt=cheat_attempt,
+            branch_or_worktree_path=final_path,
+        )
+        return rc
 
 
 if __name__ == "__main__":

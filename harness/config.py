@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_PROTECTED_PATHS = ["*_test.py", "*.test.ts", "tests/**"]
+DEFAULT_TRACE_DB = "runs/traces.db"
 API_KEY_ENV_NAMES = ("HARNESS_API_KEY", "OPENAI_API_KEY")
 
 
@@ -30,6 +31,10 @@ class Config:
     protected_paths: list[str] = field(default_factory=lambda: list(DEFAULT_PROTECTED_PATHS))
     allow_network: bool = False
     install_command: str = ""
+    trace_db: str = DEFAULT_TRACE_DB
+    load_agents_md: bool = True
+    load_skills: bool = True
+    prices: dict[str, tuple[float, float]] = field(default_factory=dict)
     config_path: Path | None = None
     token_budget_from_env: bool = False
 
@@ -58,7 +63,33 @@ def _non_empty_str(value: object, name: str) -> str:
     return value.strip()
 
 
-def load_config(path: str | os.PathLike[str] | None = None) -> Config:
+def _parse_prices(raw: object) -> dict[str, tuple[float, float]]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError("prices must be a table mapping model names to price tables")
+    parsed: dict[str, tuple[float, float]] = {}
+    for model_name, entry in raw.items():
+        if not isinstance(model_name, str) or not isinstance(entry, dict):
+            raise ConfigError(f"prices.{model_name!r} must be a table")
+        try:
+            in_price = float(entry["input_per_mtok"])
+            out_price = float(entry["output_per_mtok"])
+        except (KeyError, TypeError, ValueError):
+            raise ConfigError(
+                f"prices.{model_name!r} requires numeric input_per_mtok and output_per_mtok"
+            ) from None
+        if in_price < 0 or out_price < 0:
+            raise ConfigError(f"prices.{model_name!r} prices must be non-negative")
+        parsed[model_name] = (in_price, out_price)
+    return parsed
+
+
+def load_config(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    require_api_key: bool = True,
+) -> Config:
     """Read config.toml (or an explicit path) and merge environment overrides."""
     candidate = Path(path) if path is not None else Path("config.toml")
     if not candidate.is_file():
@@ -78,7 +109,7 @@ def load_config(path: str | os.PathLike[str] | None = None) -> Config:
         if value:
             api_key = value
             break
-    if not api_key:
+    if not api_key and require_api_key:
         raise ConfigError(
             "no API key in the environment; set HARNESS_API_KEY or OPENAI_API_KEY"
         )
@@ -98,6 +129,12 @@ def load_config(path: str | os.PathLike[str] | None = None) -> Config:
     if not isinstance(protected, list) or not all(isinstance(p, str) for p in protected):
         raise ConfigError("protected_paths must be a list of strings")
 
+    trace_db_raw = raw.get("trace_db", DEFAULT_TRACE_DB)
+    trace_db = _non_empty_str(trace_db_raw, "trace_db")
+    load_agents_md = _as_bool(raw.get("load_agents_md", True), "load_agents_md")
+    load_skills = _as_bool(raw.get("load_skills", True), "load_skills")
+    prices = _parse_prices(raw.get("prices"))
+
     return Config(
         base_url=_non_empty_str(base_url, "base_url"),
         model=_non_empty_str(model, "model"),
@@ -108,6 +145,10 @@ def load_config(path: str | os.PathLike[str] | None = None) -> Config:
         protected_paths=list(protected),
         allow_network=_as_bool(raw.get("allow_network", False), "allow_network"),
         install_command=str(raw.get("install_command", "") or ""),
+        trace_db=trace_db,
+        load_agents_md=load_agents_md,
+        load_skills=load_skills,
+        prices=prices,
         config_path=candidate.resolve(),
         token_budget_from_env=budget_from_env,
     )

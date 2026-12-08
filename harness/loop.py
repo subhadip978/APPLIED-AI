@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -11,7 +12,6 @@ from .config import Config
 from .errors import LLMError
 from .prompts import system_prompt
 from .tools import TOOL_SCHEMAS, ToolResult, Tools
-from .transcript import Transcript
 
 if TYPE_CHECKING:
     from .llm import LLM
@@ -23,6 +23,8 @@ class Outcome:
     reason: str
     steps: int = 0
     tokens: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
     usage_estimated: bool = False
     summary: str = ""
     stopped_by: str = ""
@@ -54,6 +56,74 @@ def _brief_args(arguments: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
+def _trace_system(trace: Any, content: str) -> None:
+    if hasattr(trace, "add_step"):
+        trace.add_step(kind="system", output_text=content)
+    elif trace is not None:
+        trace.message({"role": "system", "content": content})
+
+
+def _trace_user(trace: Any, content: str) -> None:
+    if hasattr(trace, "add_step"):
+        trace.add_step(kind="system", tool="user", output_text=content)
+    elif trace is not None:
+        trace.message({"role": "user", "content": content})
+
+
+def _trace_assistant(
+    trace: Any,
+    message: dict[str, Any],
+    prompt_tokens: int,
+    completion_tokens: int,
+    llm_ms: float,
+) -> None:
+    if hasattr(trace, "add_step"):
+        calls = message.get("tool_calls") or []
+        tool_names = ",".join((c.get("function") or {}).get("name", "") for c in calls) or None
+        trace.add_step(
+            kind="assistant",
+            tool=tool_names,
+            input_json=json.dumps(calls, ensure_ascii=False, default=str) if calls else "",
+            output_text=message.get("content") or "",
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            llm_ms=llm_ms,
+        )
+    elif trace is not None:
+        trace.message(message)
+
+
+def _trace_tool(
+    trace: Any,
+    call: dict[str, Any],
+    name: str,
+    raw_args: str,
+    result: ToolResult,
+    tool_ms: float,
+) -> None:
+    result_dict = result.as_dict()
+    if hasattr(trace, "add_step"):
+        exit_code = result.meta.get("exit_code")
+        trace.add_step(
+            kind="tool",
+            tool=name,
+            input_json=raw_args,
+            output_text=result.output,
+            ok=result.ok,
+            exit_code=int(exit_code) if isinstance(exit_code, int) else None,
+            tool_ms=tool_ms,
+        )
+    elif trace is not None:
+        trace.tool(call, result_dict)
+        trace.message(
+            {
+                "role": "tool",
+                "tool_call_id": call.get("id", ""),
+                "content": json.dumps(result_dict, ensure_ascii=False),
+            }
+        )
+
+
 # [Agent Loop] Core single-pass ReAct loop:
 #   system prompt + task -> LLM.chat() -> sequential tool dispatch -> tool messages.
 # Enforces max_steps and token_budget, nudges once on an empty turn, and exits
@@ -63,25 +133,28 @@ def run_task(
     config: Config,
     tools: Tools,
     llm: LLM,
-    transcript: Transcript,
+    transcript: Any,
     out: Callable[[str], None] = print,
     max_steps: int | None = None,
+    system_override: str | None = None,
 ) -> Outcome:
     step_limit = max_steps or config.max_steps
+    sys_content = (
+        system_override
+        if system_override is not None
+        else system_prompt(config, str(tools.root), step_limit, config.token_budget)
+    )
     messages: list[dict[str, Any]] = [
-        {
-            "role": "system",
-            "content": system_prompt(
-                config, str(tools.root), step_limit, config.token_budget
-            ),
-        },
+        {"role": "system", "content": sys_content},
         {"role": "user", "content": task},
     ]
-    transcript.message(messages[0])
-    transcript.message(messages[1])
+    _trace_system(transcript, sys_content)
+    _trace_user(transcript, task)
 
     steps = 0
     tokens = 0
+    prompt_tokens = 0
+    completion_tokens = 0
     estimated = False
     nudged = False
     last_message = ""
@@ -93,6 +166,8 @@ def run_task(
                 f"step cap reached ({step_limit} steps)",
                 steps,
                 tokens,
+                prompt_tokens,
+                completion_tokens,
                 estimated,
                 last_message,
                 tools,
@@ -104,6 +179,8 @@ def run_task(
                 f"token budget reached ({tokens}/{config.token_budget})",
                 steps,
                 tokens,
+                prompt_tokens,
+                completion_tokens,
                 estimated,
                 last_message,
                 tools,
@@ -111,6 +188,7 @@ def run_task(
             )
 
         out(f"\n--- turn {steps + 1}/{step_limit} ---")
+        t0 = time.perf_counter()
         try:
             message, usage = llm.chat(messages, TOOL_SCHEMAS)
         except LLMError as exc:
@@ -119,24 +197,37 @@ def run_task(
                 f"API error: {exc}",
                 steps,
                 tokens,
+                prompt_tokens,
+                completion_tokens,
                 estimated,
                 last_message,
                 tools,
                 out,
             )
+        llm_ms = (time.perf_counter() - t0) * 1000.0
 
         messages.append(message)
-        transcript.message(message)
         steps += 1
         last_message = message.get("content") or ""
         if last_message.strip():
             out(f"assistant: {' '.join(last_message.split())[:300]}")
 
         if usage and usage.get("total_tokens"):
-            tokens += int(usage["total_tokens"])
+            step_prompt = int(usage.get("prompt_tokens") or 0)
+            step_completion = int(usage.get("completion_tokens") or 0)
+            step_total = int(usage["total_tokens"])
+            prompt_tokens += step_prompt
+            completion_tokens += step_completion
+            tokens += step_total
         else:
             estimated = True
+            step_prompt = estimate_tokens(messages[:-1])
+            step_completion = estimate_tokens([message])
+            prompt_tokens += step_prompt
+            completion_tokens += step_completion
             tokens += estimate_tokens(messages)
+        _trace_assistant(transcript, message, step_prompt, step_completion, llm_ms)
+
         suffix = " (estimated)" if estimated else ""
         out(f"tokens: {tokens}/{budget_text(config)}{suffix}")
 
@@ -153,7 +244,7 @@ def run_task(
                     ),
                 }
                 messages.append(nudge)
-                transcript.message(nudge)
+                _trace_user(transcript, nudge["content"])
                 out("no tool call; nudging once")
                 continue
             return _stop(
@@ -161,6 +252,8 @@ def run_task(
                 "model returned no tool call after one nudge",
                 steps,
                 tokens,
+                prompt_tokens,
+                completion_tokens,
                 estimated,
                 last_message,
                 tools,
@@ -173,6 +266,7 @@ def run_task(
             raw_args = function.get("arguments") or "{}"
             out(f"-> {name}({raw_args if len(raw_args) < 120 else raw_args[:117] + '...'})")
 
+            t_tool = time.perf_counter()
             try:
                 arguments = json.loads(raw_args)
                 if not isinstance(arguments, dict):
@@ -187,9 +281,10 @@ def run_task(
             else:
                 out(f"   {_brief_args(arguments)}")
                 result = tools.dispatch(name, arguments)
+            tool_ms = (time.perf_counter() - t_tool) * 1000.0
 
             result_dict = result.as_dict()
-            transcript.tool(call, result_dict)
+            _trace_tool(transcript, call, name, raw_args, result, tool_ms)
             out(f"   {_one_line(result)}")
 
             tool_message = {
@@ -198,7 +293,6 @@ def run_task(
                 "content": json.dumps(result_dict, ensure_ascii=False),
             }
             messages.append(tool_message)
-            transcript.message(tool_message)
 
             if tools.done_accepted:
                 return Outcome(
@@ -206,6 +300,8 @@ def run_task(
                     "done accepted",
                     steps=steps,
                     tokens=tokens,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
                     usage_estimated=estimated,
                     summary=tools.summary,
                     stopped_by="done",
@@ -223,6 +319,8 @@ def _stop(
     reason: str,
     steps: int,
     tokens: int,
+    prompt_tokens: int,
+    completion_tokens: int,
     estimated: bool,
     last_message: str,
     tools: Tools,
@@ -259,6 +357,8 @@ def _stop(
         reason,
         steps=steps,
         tokens=tokens,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
         usage_estimated=estimated,
         stopped_by=stopped_by,
         last_message=last_message,
