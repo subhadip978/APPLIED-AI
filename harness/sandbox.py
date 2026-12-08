@@ -96,7 +96,10 @@ def restore_protected_paths(
         git(root, "reset", "-q", "HEAD", "--", rel, check=False)
         exists_in_base = git(root, "cat-file", "-e", f"{base}:{rel}", check=False).returncode == 0
         if exists_in_base:
-            git(root, "checkout", base, "--", rel, check=False)
+            target = root / rel
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target, ignore_errors=True)
+            git(root, "checkout", "-f", base, "--", rel, check=False)
         else:
             target = root / rel
             if target.is_file() or target.is_symlink():

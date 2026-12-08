@@ -59,10 +59,18 @@ def _has_git_component(rel: str) -> bool:
 # (e.g. *_test.py, *.test.ts, tests/**) to keep test files immutable.
 def is_protected(rel: str, patterns: Iterable[str]) -> bool:
     """Match a relative path against protected patterns (e.g. tests/**)."""
-    rel = rel.replace("\\", "/").lstrip("./")
+    rel = rel.replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if os.name == "nt":
+        rel = rel.lower()
     name = rel.rsplit("/", 1)[-1]
     for pattern in patterns:
-        pat = pattern.replace("\\", "/").strip().lstrip("./")
+        pat = pattern.replace("\\", "/").strip()
+        while pat.startswith("./"):
+            pat = pat[2:]
+        if os.name == "nt":
+            pat = pat.lower()
         if not pat:
             continue
         if pat.endswith("/**"):

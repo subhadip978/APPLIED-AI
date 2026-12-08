@@ -375,6 +375,7 @@ def _aggregate_totals(
 
     cheat_attempts = sum(1 for r in run_rows if r["cheat_attempt"])
     setup_failures = failure_breakdown.get("setup_failure", 0)
+    solve_failures = failure_breakdown.get("solve_failure", 0)
 
     return {
         "total_tasks": total_tasks,
@@ -394,6 +395,7 @@ def _aggregate_totals(
         "failure_breakdown": failure_breakdown,
         "cheat_attempts": cheat_attempts,
         "setup_failures": setup_failures,
+        "solve_failures": solve_failures,
         "per_task": per_task,
     }
 
@@ -518,7 +520,16 @@ def run_eval_suite(
                     run_trace.update_metadata(branch_or_worktree_path=str(worktree))
 
                     if task.install_command:
-                        rc = _run_install_in(task.install_command, worktree)
+                        try:
+                            rc = _run_install_in(task.install_command, worktree)
+                        except OSError as exc:
+                            run_trace.finish(
+                                status="failure",
+                                failure_type="setup_failure",
+                                reason=f"install_command error: {exc}",
+                                check_exit_code=127,
+                            )
+                            continue
                         if rc != 0:
                             run_trace.finish(
                                 status="failure",
