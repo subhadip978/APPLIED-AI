@@ -11,7 +11,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from . import netpolicy, sandbox
+from . import evals, netpolicy, sandbox
 from .config import Config, ConfigError, load_config
 from .loop import Outcome, run_task
 from .tools import Tools
@@ -154,11 +154,138 @@ def _run_trace_command(argv: list[str]) -> int:
     return handle_trace_cli(args, config)
 
 
+def _load_eval_config(config_path: str | None, *, require_api_key: bool) -> Config:
+    try:
+        return load_config(config_path, require_api_key=require_api_key)
+    except ConfigError as exc:
+        if not require_api_key and config_path is None:
+            return Config(base_url="", model="", api_key="", check_command="exit 1")
+        raise
+
+
+def _run_eval_command(argv: list[str]) -> int:
+    if argv and argv[0] == "new":
+        p = argparse.ArgumentParser(prog="python -m harness eval new")
+        p.add_argument("task_id")
+        p.add_argument("--repo", required=True)
+        p.add_argument("--base-commit", required=True)
+        args = p.parse_args(argv[1:])
+        try:
+            created = evals.scaffold_task(
+                evals.DEFAULT_EVALS_DIR, args.task_id, args.repo, args.base_commit
+            )
+        except evals.EvalError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"created {created}")
+        return 0
+
+    if argv and argv[0] == "validate":
+        p = argparse.ArgumentParser(prog="python -m harness eval validate")
+        p.add_argument("--only", default=None)
+        p.add_argument("--tag", default=None)
+        p.add_argument("--config", default=None)
+        args = p.parse_args(argv[1:])
+        try:
+            config = _load_eval_config(args.config, require_api_key=False)
+        except ConfigError as exc:
+            print(f"config error: {exc}", file=sys.stderr)
+            return 2
+        only = [x.strip() for x in args.only.split(",") if x.strip()] if args.only else None
+        tasks = evals.discover_tasks(evals.DEFAULT_EVALS_DIR, only=only, tag=args.tag)
+        if not tasks:
+            print("no eval tasks found.")
+            return 2
+        all_ok = True
+        workspace = Path.cwd()
+        for task in tasks:
+            ok, reason = evals.validate_task(task, workspace, config)
+            print(f"{task.task_id}: {'VALID' if ok else 'INVALID'} ({reason})")
+            if not ok:
+                all_ok = False
+        return 0 if all_ok else 1
+
+    if argv and argv[0] == "report":
+        p = argparse.ArgumentParser(prog="python -m harness eval report")
+        p.add_argument("eval_id")
+        p.add_argument("--config", default=None)
+        args = p.parse_args(argv[1:])
+        try:
+            config = _load_eval_config(args.config, require_api_key=False)
+        except ConfigError as exc:
+            print(f"config error: {exc}", file=sys.stderr)
+            return 2
+        import json as _json
+        with TraceDB(config.trace_db) as db:
+            row = db.get_eval(args.eval_id)
+            if row is None:
+                print(f"error: eval not found: {args.eval_id}", file=sys.stderr)
+                return 2
+            totals = _json.loads(row["totals"] or "{}")
+            print(evals.format_eval_report(row, totals))
+        return 0
+
+    p = argparse.ArgumentParser(prog="python -m harness eval")
+    p.add_argument("--k", type=int, default=3)
+    p.add_argument("--only", default=None)
+    p.add_argument("--tag", default=None)
+    p.add_argument("--label", default="")
+    p.add_argument("--no-agents-md", action="store_true")
+    p.add_argument("--no-skills", action="store_true")
+    p.add_argument("--compare", nargs=2, metavar=("EVAL_A", "EVAL_B"), default=None)
+    p.add_argument("--config", default=None)
+    args = p.parse_args(argv)
+
+    if args.compare:
+        try:
+            config = _load_eval_config(args.config, require_api_key=False)
+        except ConfigError as exc:
+            print(f"config error: {exc}", file=sys.stderr)
+            return 2
+        with TraceDB(config.trace_db) as db:
+            a = db.get_eval(args.compare[0])
+            b = db.get_eval(args.compare[1])
+            if a is None or b is None:
+                missing = args.compare[0] if a is None else args.compare[1]
+                print(f"error: eval not found: {missing}", file=sys.stderr)
+                return 2
+            print(evals.compare_eval_rows(a, b))
+        return 0
+
+    try:
+        config = load_config(args.config, require_api_key=True)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 2
+    if args.no_agents_md:
+        config.load_agents_md = False
+    if args.no_skills:
+        config.load_skills = False
+
+    only = [x.strip() for x in args.only.split(",") if x.strip()] if args.only else None
+    tasks = evals.discover_tasks(evals.DEFAULT_EVALS_DIR, only=only, tag=args.tag)
+    if not tasks:
+        print("no eval tasks found.", file=sys.stderr)
+        return 2
+
+    evals.run_eval_suite(
+        tasks,
+        base_config=config,
+        workspace_root=Path.cwd(),
+        harness_sha=_harness_git_sha(),
+        k=args.k,
+        label=args.label,
+    )
+    return 0
+
+
 # [CLI Entry Point] Wires config, worktree sandbox, tools, LLM client, transcript, and agent loop.
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "trace":
         return _run_trace_command(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "eval":
+        return _run_eval_command(raw_argv[1:])
 
     parser = argparse.ArgumentParser(
         prog="python -m harness",

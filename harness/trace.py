@@ -61,6 +61,21 @@ CREATE TABLE IF NOT EXISTS steps (
 """
 
 
+_EVAL_RUNS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS eval_runs (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    model TEXT NOT NULL,
+    harness_git_sha TEXT NOT NULL,
+    agents_md_enabled INTEGER NOT NULL,
+    skills_enabled INTEGER NOT NULL,
+    k INTEGER NOT NULL,
+    totals TEXT NOT NULL DEFAULT '{}'
+)
+"""
+
+
 def utc_now_iso() -> str:
     """Return current UTC time as an ISO-8601 string."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -132,6 +147,7 @@ class TraceDB:
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute(_RUNS_SCHEMA)
         self.conn.execute(_STEPS_SCHEMA)
+        self.conn.execute(_EVAL_RUNS_SCHEMA)
         self.conn.commit()
 
     def close(self) -> None:
@@ -200,6 +216,58 @@ class TraceDB:
             LIMIT ?
             """,
             (limit,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def start_eval(
+        self,
+        *,
+        eval_id: str,
+        label: str,
+        model: str,
+        harness_git_sha: str,
+        agents_md_enabled: bool,
+        skills_enabled: bool,
+        k: int,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO eval_runs (
+                id, label, started_at, model, harness_git_sha,
+                agents_md_enabled, skills_enabled, k, totals
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                eval_id,
+                label,
+                utc_now_iso(),
+                model,
+                harness_git_sha,
+                1 if agents_md_enabled else 0,
+                1 if skills_enabled else 0,
+                k,
+                "{}",
+            ),
+        )
+        self.conn.commit()
+
+    def finish_eval(self, eval_id: str, totals: dict[str, Any]) -> None:
+        self.conn.execute(
+            "UPDATE eval_runs SET totals = ? WHERE id = ?",
+            (json.dumps(totals, ensure_ascii=False), eval_id),
+        )
+        self.conn.commit()
+
+    def get_eval(self, eval_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM eval_runs WHERE id = ?", (eval_id,)
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_runs_for_eval(self, eval_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM runs WHERE eval_id = ? ORDER BY task_id ASC, attempt ASC, id ASC",
+            (eval_id,),
         ).fetchall()
         return [dict(row) for row in rows]
 

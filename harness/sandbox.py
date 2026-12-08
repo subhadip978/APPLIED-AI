@@ -6,6 +6,9 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Iterable
+
+from .paths import is_protected
 
 _GIT_ENV = {
     **os.environ,
@@ -52,9 +55,55 @@ def changed_paths(root: Path, rev: str) -> list[str]:
     names: list[str] = []
     diff = git(root, "diff", "--name-only", rev, check=False)
     names.extend(line.strip() for line in diff.stdout.splitlines() if line.strip())
+    staged = git(root, "diff", "--cached", "--name-only", rev, check=False)
+    names.extend(line.strip() for line in staged.stdout.splitlines() if line.strip())
     untracked = git(root, "ls-files", "--others", "--exclude-standard", check=False)
     names.extend(line.strip() for line in untracked.stdout.splitlines() if line.strip())
     return sorted(set(names))
+
+
+def clone_repo(url_or_path: str, dest: Path) -> None:
+    """Clone a repository URL or path into dest."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        ["git", "clone", "--quiet", url_or_path, str(dest)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=_GIT_ENV,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise RuntimeError(f"git clone failed ({proc.returncode}): {detail}")
+
+
+def apply_patch(root: Path, patch_path: Path) -> None:
+    """Apply a patch file cleanly inside root."""
+    git(root, "apply", "--whitespace=nowarn", str(patch_path))
+
+
+# [Sandboxing / Eval Hardening] Restores protected files from base_commit and deletes
+# untracked protected files so bash tampering cannot affect final eval scoring.
+def restore_protected_paths(
+    root: Path, base: str, protected_patterns: Iterable[str]
+) -> list[str]:
+    """Record touched protected paths, restore tracked ones from base, delete untracked ones."""
+    patterns = list(protected_patterns)
+    changed = changed_paths(root, base)
+    touched = [p for p in changed if is_protected(p, patterns)]
+    for rel in touched:
+        git(root, "reset", "-q", "HEAD", "--", rel, check=False)
+        exists_in_base = git(root, "cat-file", "-e", f"{base}:{rel}", check=False).returncode == 0
+        if exists_in_base:
+            git(root, "checkout", base, "--", rel, check=False)
+        else:
+            target = root / rel
+            if target.is_file() or target.is_symlink():
+                target.unlink(missing_ok=True)
+            elif target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+    return touched
 
 
 def diffstat(root: Path, rev: str) -> str:
