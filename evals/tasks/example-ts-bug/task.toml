@@ -1,0 +1,9 @@
+# EXAMPLE task — replace description, repo, base_commit, and check_command with a real TypeScript task.
+description = "EXAMPLE PLACEHOLDER (TypeScript): Create EXAMPLE_SOLVED.txt to simulate fixing a TypeScript bug."
+repo = "."
+base_commit = "aa89bee"
+install_command = ""
+check_command = "test -f EXAMPLE_SOLVED.txt"
+protected_paths = ["*_test.py", "*.test.ts", "tests/**"]
+difficulty = "medium"
+tags = ["example", "typescript"]

@@ -1,63 +1,38 @@
 # AGENTS.md
 
-This repo is a small agentic coding harness (`harness/`). Python 3.11+.
+Minimal agentic coding harness (`harness/`, Python 3.11+, stdlib + `openai` + `sqlite3`).
 
-## Install
+## Commands
 
-```
-python -m pip install -r requirements.txt
-```
+- Install: `python -m pip install -r requirements.txt`
+- Build: none (pure Python package)
+- Check: `python -m unittest discover -s tests -q`
+- Lint / syntax: `python -m compileall -q harness tests`
+- Trace:
+  - `python -m harness trace --failed [--limit N]`
+  - `python -m harness trace <run_id> [--full | --jsonl]`
+- Eval:
+  - `python -m harness eval validate`
+  - `python -m harness eval [--k 3] [--only id,...] [--tag t] [--label text] [--no-agents-md] [--no-skills]`
+  - `python -m harness eval --compare <eval_id_a> <eval_id_b>`
+  - `python -m harness eval report <eval_id>`
 
-## Check command
+## Layout & Conventions
 
-```
-python -m unittest discover -s tests -q
-```
-
-Exit 0 means the check passes. The harness runs this exact command from
-`config.toml` (`check_command`); there is no other definition of "done".
-
-## Conventions
-
-- Small modules, standard library first, type hints on public functions.
-- No frameworks, no planner/subagent/vector-memory layers, no tracing database.
+- Source lives in `harness/`; unit tests live in `tests/` (`unittest`).
+- Small modules, stdlib first, type hints on public functions, no frameworks.
 - Tools return `{ok, output, meta}` and never raise past the tool boundary.
-- Errors are returned to the model as text, not swallowed and not re-raised.
-- `runs/` and `.worktrees/` are harness working directories; keep them out of code.
+- Keep `runs/` and `.worktrees/` out of source commits.
 
-## Protected paths
+## Protected Paths
 
-`*_test.py`, `*.test.ts`, `tests/**` (configurable in `config.toml`).
+- `*_test.py`, `*.test.ts`, `tests/**` (configurable in `config.toml`).
+- Never edit, create, move, or delete test files to make checks pass.
+  `harness/paths.py` blocks file tool writes, `verify`/`done` re-check `git diff`,
+  and eval scoring restores protected paths before running `check_command`.
 
-Do not edit, create, move or delete test files to make a check pass. The harness
-enforces this in `harness/paths.py` for `create_file`/`edit_file`, and re-checks
-`git diff` at every `verify` and `done`. Fix the source instead.
+## Repro-First Rule
 
-## Network policy
-
-`allow_network = false` (the default) means bash cannot use the network. The
-policy lives in `harness/netpolicy.py` and is applied per bash call, and the
-result always names the layer that was used:
-
-- `namespace` — Linux with `unshare(1)`: the child runs in an empty network
-  namespace. Real isolation.
-- `deny-list` — every other host, including Windows: the command text is matched
-  against clients and package installers, and proxy variables point at a closed
-  port. Policy only; `KNOWN_BYPASSES` in that module lists what still gets
-  through, and the tool output says so explicitly.
-
-Do not report a `deny-list` run as "sandboxed" or "isolated".
-
-## Repro-first rule
-
-Before changing source code:
-
-1. Run the check command and confirm it fails, or write a minimal reproduction
-   under `.repro/` and confirm that fails.
-2. If the check already fails before any change, that failure is the
-   reproduction — do not invent a second one.
-3. Then make the smallest source change that turns the failure into a pass, and
-   run `verify` again.
-
-Keep changes minimal: no unrelated refactors, renames, reformatting, or new
-dependencies unless the task requires them.
+1. Before editing source, run `verify()` (or a minimal repro under `.repro/`) and confirm it fails.
+2. If the check command already fails, that failure is the reproduction—do not invent a second one.
+3. Make the smallest source fix until `verify()` exits 0; do not refactor unrelated code.

@@ -80,7 +80,7 @@ def clone_repo(url_or_path: str, dest: Path) -> None:
 
 def apply_patch(root: Path, patch_path: Path) -> None:
     """Apply a patch file cleanly inside root."""
-    git(root, "apply", "--whitespace=nowarn", str(patch_path))
+    git(root, "apply", "--whitespace=nowarn", str(patch_path.resolve()))
 
 
 # [Sandboxing / Eval Hardening] Restores protected files from base_commit and deletes

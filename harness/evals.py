@@ -111,7 +111,7 @@ def load_task(task_dir: Path) -> EvalTask:
     if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
         raise EvalError(f"{toml_path}: tags must be a list of strings")
 
-    patch_file = task_dir / "reference.patch"
+    patch_file = (task_dir / "reference.patch").resolve()
     return EvalTask(
         task_id=task_dir.name,
         path=task_dir,
