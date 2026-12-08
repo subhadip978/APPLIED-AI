@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from . import netpolicy
 from .config import Config
 
 
+# [Agent Loop / Prompting] Builds the system prompt defining the repro-first workflow,
+# protected-path rules, sandbox constraints, and available tools.
 def system_prompt(config: Config, root: str, max_steps: int, token_budget: int) -> str:
     protected = ", ".join(config.protected_paths) or "(none)"
     return f"""You are an autonomous coding agent working in a git worktree at {root}.
@@ -31,7 +34,8 @@ Rules:
 - Read before you edit. edit_file needs an exact, unique old_string.
 - bash runs in the worktree with a 300s timeout and a minimal environment.
   Do not look for secrets; they are not there.
-- Network access from bash is {"allowed" if config.allow_network else "disabled"}.
+- Network access from bash is: {netpolicy.command_note(config.allow_network)}.
+  Do not try to reach the network; here it is a policy check, not a sandbox.
 - There is no planner, no subagents and no retry pass: you get one pass.
   You have at most {max_steps} steps and about {token_budget} tokens.
 

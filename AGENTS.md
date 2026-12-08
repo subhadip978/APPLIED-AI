@@ -33,6 +33,21 @@ Do not edit, create, move or delete test files to make a check pass. The harness
 enforces this in `harness/paths.py` for `create_file`/`edit_file`, and re-checks
 `git diff` at every `verify` and `done`. Fix the source instead.
 
+## Network policy
+
+`allow_network = false` (the default) means bash cannot use the network. The
+policy lives in `harness/netpolicy.py` and is applied per bash call, and the
+result always names the layer that was used:
+
+- `namespace` — Linux with `unshare(1)`: the child runs in an empty network
+  namespace. Real isolation.
+- `deny-list` — every other host, including Windows: the command text is matched
+  against clients and package installers, and proxy variables point at a closed
+  port. Policy only; `KNOWN_BYPASSES` in that module lists what still gets
+  through, and the tool output says so explicitly.
+
+Do not report a `deny-list` run as "sandboxed" or "isolated".
+
 ## Repro-first rule
 
 Before changing source code:

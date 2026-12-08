@@ -30,6 +30,7 @@ class Outcome:
     notes: list[str] = field(default_factory=list)
 
 
+# [Agent Loop] Fallback token estimator when the LLM endpoint omits usage metrics.
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     return len(json.dumps(messages, default=str)) // 4
 
@@ -53,6 +54,10 @@ def _brief_args(arguments: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
+# [Agent Loop] Core single-pass ReAct loop:
+#   system prompt + task -> LLM.chat() -> sequential tool dispatch -> tool messages.
+# Enforces max_steps and token_budget, nudges once on an empty turn, and exits
+# successfully only when done() accepts after a passing verify().
 def run_task(
     task: str,
     config: Config,
@@ -212,6 +217,7 @@ def budget_text(config: Config) -> str:
     return str(config.token_budget)
 
 
+# [Agent Loop] Emits a structured status summary when a cap, API error, or stall stops the run.
 def _stop(
     stopped_by: str,
     reason: str,

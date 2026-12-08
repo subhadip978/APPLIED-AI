@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 
+# [Observability] Appends every loop message, tool call, and event to runs/<task-id>.jsonl.
 class Transcript:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

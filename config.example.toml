@@ -16,6 +16,12 @@ check_command = "python -m unittest discover -s tests -q"
 protected_paths = ["*_test.py", "*.test.ts", "tests/**"]
 
 # bash has no network access unless this is true.
+# With false, the harness applies the strongest layer the host supports and
+# says which one it used in every bash result:
+#   - Linux with unshare(1): real kernel network namespace.
+#   - Everything else (including Windows): command deny-list plus proxy
+#     variables aimed at a closed port. This is a policy, not a sandbox: a
+#     script file run by an interpreter can still reach the network.
 allow_network = false
 
 # Optional: run once before the agent loop, with network allowed.

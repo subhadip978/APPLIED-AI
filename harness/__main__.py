@@ -11,7 +11,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from . import sandbox
+from . import netpolicy, sandbox
 from .config import Config, ConfigError, load_config
 from .llm import LLM
 from .loop import Outcome, run_task
@@ -24,6 +24,8 @@ def _task_id() -> str:
     return f"{stamp}-{secrets.token_hex(2)}"
 
 
+# [Lifecycle / Pre-Loop] Runs optional dependency installation in the main checkout with
+# network enabled before starting the isolated agent loop.
 def _run_install(command: str, repo: Path) -> int:
     """Dependency install: separate step, before the loop, network allowed."""
     bash = shutil.which("bash")
@@ -59,11 +61,13 @@ def _print_header(config: Config, repo: Path, base: str, worktree: Path, branch:
     print(f"  model:     {config.model} @ {config.base_url}")
     print(f"  check:     {config.check_command}")
     print(f"  protected: {', '.join(config.protected_paths)}")
-    print(f"  network:   {'allowed' if config.allow_network else 'disabled'}")
+    print(f"  network:   {netpolicy.command_note(config.allow_network)}")
     print(f"  limits:    {config.max_steps} steps, {config.token_budget} tokens")
     print("=" * 72)
 
 
+# [Lifecycle / Post-Loop] Commits changes, writes runs/<task-id>.patch, and removes the
+# worktree on success, or preserves the worktree for inspection on failure.
 def _finish(
     outcome: Outcome,
     config: Config,
@@ -113,6 +117,7 @@ def _finish(
     return 1
 
 
+# [CLI Entry Point] Wires config, worktree sandbox, tools, LLM client, transcript, and agent loop.
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m harness",

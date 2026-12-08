@@ -14,11 +14,14 @@ RETRIES = 3
 RETRY_DELAYS = (2, 5, 10)
 
 
+# [Tool Calling / Model Client] OpenAI-compatible client with native function calling.
 class LLM:
     def __init__(self, config: Config) -> None:
         self.config = config
         self.client = OpenAI(api_key=config.api_key, base_url=config.base_url)
 
+    # [Tool Calling] Sends messages + TOOL_SCHEMAS with retry backoff and normalizes
+    # the assistant response (content + tool_calls) and token usage for the loop.
     def chat(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:

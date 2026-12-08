@@ -46,6 +46,7 @@ def status_porcelain(root: Path) -> str:
     return git(root, "status", "--porcelain", check=False).stdout
 
 
+# [Sandboxing / Diff Inspection] Lists all tracked and untracked changes relative to rev.
 def changed_paths(root: Path, rev: str) -> list[str]:
     """Tracked changes vs rev plus untracked files (git itself excluded)."""
     names: list[str] = []
@@ -60,11 +61,14 @@ def diffstat(root: Path, rev: str) -> str:
     return git(root, "diff", "--stat", rev, check=False).stdout.strip()
 
 
+# [Sandboxing / Git Worktree] Isolates each task in .worktrees/<task-id> on a new branch
+# from HEAD so the main checkout remains untouched.
 def create_worktree(repo: Path, path: Path, branch: str, base: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     git(repo, "worktree", "add", "-b", branch, str(path), base)
 
 
+# [Sandboxing / Cleanup] Removes the temporary task worktree directory after success.
 def remove_worktree(repo: Path, path: Path) -> None:
     git(repo, "worktree", "remove", "--force", str(path), check=False)
     git(repo, "worktree", "prune", check=False)
@@ -72,6 +76,7 @@ def remove_worktree(repo: Path, path: Path) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
+# [Sandboxing / Commit] Stages and commits all worktree changes to the task branch on success.
 def commit_all(root: Path, message: str) -> str | None:
     """Stage everything and commit; returns the new commit sha or None."""
     git(root, "add", "-A")

@@ -104,6 +104,51 @@ class ToolsTest(unittest.TestCase):
             self.assertFalse(result.ok, command)
             self.assertIn("deny-list", result.output, command)
 
+    def test_bash_network_policy_blocks_clients_and_inline_calls(self):
+        blocked = (
+            "curl https://example.com",
+            "wget -q http://example.com/x",
+            'python -c "import urllib.request; urllib.request.urlopen(x)"',
+            'node -e "fetch(\'https://example.com\')"',
+            "bash -c 'exec 3<>/dev/tcp/1.1.1.1/80'",
+            "powershell -c Invoke-WebRequest https://example.com",
+            "certutil -urlcache -f http://example.com/x y",
+            "git clone https://example.com/r.git",
+        )
+        for command in blocked:
+            result = self.tools.bash(command)
+            self.assertFalse(result.ok, command)
+            self.assertIn("network is disabled", result.output, command)
+
+    def test_bash_network_policy_leaves_local_commands_alone(self):
+        for command in (
+            "echo hi",
+            'python -c "print(sum([1, 2]))"',
+            "ssh-keygen -l -f known_hosts.pub",
+            "git status --short",
+            "python -m unittest discover -s tests -q",
+        ):
+            result = self.tools.bash(command)
+            self.assertNotIn("network is disabled", result.output, command)
+
+    def test_bash_reports_network_mode_and_closed_proxy(self):
+        result = self.tools.bash('echo "proxy:$HTTPS_PROXY"')
+        self.assertTrue(result.ok, result.output)
+        self.assertIn("127.0.0.1:9", result.output)
+        self.assertIn(result.meta["network_mode"], {"deny-list", "namespace"})
+        self.assertEqual(
+            result.meta["network_isolated"], result.meta["network_mode"] == "namespace"
+        )
+        if result.meta["network_mode"] == "deny-list":
+            self.assertIn("no OS isolation", result.output)
+
+    def test_bash_allow_network_skips_policy(self):
+        tools = Tools(self.root, make_config(self.root, allow_network=True), "")
+        result = tools.bash('echo "proxy:$HTTPS_PROXY"; curl -s http://127.0.0.1:9 || true')
+        self.assertTrue(result.ok, result.output)
+        self.assertEqual(result.meta["network_mode"], "allowed")
+        self.assertNotIn("proxy:http", result.output)
+
     def test_bash_minimal_environment_hides_secrets(self):
         os.environ["HARNESS_FAKE_SECRET"] = "supersecret"
         try:

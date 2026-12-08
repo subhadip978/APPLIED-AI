@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import sandbox
+from . import netpolicy, sandbox
 from .config import Config
 from .paths import (
     ToolError,
@@ -67,15 +67,6 @@ _DENY_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"), "fork bomb"),
 ]
 
-_NETWORK_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\b(?:curl|wget|scp|ssh|ftp|telnet|nc|ncat|socat)\b"), "network client"),
-    (re.compile(r"\bgit\s+(?:clone|fetch|pull|push|remote\s+update|submodule\s+update)\b"), "git network command"),
-    (re.compile(r"\b(?:pip|pip3|uv\s+pip|poetry|pipx)\b[^;&|]*\b(?:install|download|sync|add)\b"), "package install"),
-    (re.compile(r"\b(?:npm|pnpm|yarn|bun)\b[^;&|]*\b(?:install|add|update|ci)\b"), "package install"),
-    (re.compile(r"\b(?:apt|apt-get|yum|dnf|apk|brew|choco|winget|scoop)\b[^;&|]*\b(?:install|update|upgrade|add)\b"), "package manager"),
-    (re.compile(r"\bgo\s+(?:get|install|mod\s+download)\b"), "go module download"),
-    (re.compile(r"\bcargo\s+(?:add|install|fetch|update)\b"), "cargo network command"),
-]
 
 
 @dataclass
@@ -178,6 +169,8 @@ def _truncate(text: str, limit: int = MAX_OUTPUT_LINES) -> tuple[str, bool]:
     return text, False
 
 
+# [Sandboxing / Secrets] Builds an allow-listed environment so API keys and credential
+# variables are never exposed to bash or verify subprocesses.
 def _minimal_env() -> dict[str, str]:
     allow = _ENV_ALLOWLIST_WINDOWS if os.name == "nt" else _ENV_ALLOWLIST_POSIX
     env: dict[str, str] = {}
@@ -207,6 +200,7 @@ def _find_bash() -> str | None:
     return None
 
 
+# [Sandboxing / Process Control] Terminates timed-out subprocesses and their child trees.
 def _kill_tree(proc: subprocess.Popen[str]) -> None:
     if os.name == "nt":
         subprocess.run(
@@ -221,6 +215,8 @@ def _kill_tree(proc: subprocess.Popen[str]) -> None:
             proc.kill()
 
 
+# [Tool Calling & Guardrails] Implements the 6 model-facing tools with path containment,
+# dirty-state tracking, and code-enforced verify/done completion gates.
 class Tools:
     def __init__(self, root: Path, config: Config, base_commit: str) -> None:
         self.root = root
@@ -240,6 +236,8 @@ class Tools:
     def _ok(self, output: str, **meta: Any) -> ToolResult:
         return ToolResult(True, output, meta)
 
+    # [Sandboxing / Guardrail] Detects edits to protected test paths via git diff/status
+    # so bash modifications cannot bypass create_file/edit_file restrictions.
     def protected_violations(self) -> list[str]:
         changed = sandbox.changed_paths(self.root, self.base_commit)
         return [p for p in changed if is_protected(p, self.config.protected_paths)]
@@ -256,23 +254,15 @@ class Tools:
         )
         return path, rel
 
+    # [Sandboxing / Execution] Executes commands in the worktree with a minimal env,
+    # 300s timeout + process-tree kill, and optional network policy enforcement.
     def _run_shell(
         self, command: str, *, timeout: int, apply_network_policy: bool
     ) -> dict[str, Any]:
-        env = _minimal_env()
-        isolated = False
-        if apply_network_policy and not self.config.allow_network:
-            if os.name != "nt" and shutil.which("unshare") and shutil.which("bash"):
-                argv: Any = ["unshare", "-n", "--", "bash", "-c", command]
-                shell = False
-                isolated = True
-            else:
-                argv = self._bash_argv(command)
-                shell = False
-        else:
-            argv = self._bash_argv(command)
-            shell = False
-            isolated = self.config.allow_network
+        blocked = apply_network_policy and not self.config.allow_network
+        env = netpolicy.subprocess_env(_minimal_env(), blocked)
+        argv, mode = netpolicy.plan(self._bash_argv(command), blocked)
+        isolated = mode == "namespace"
 
         popen_kwargs: dict[str, Any] = {}
         if os.name == "nt":
@@ -289,7 +279,6 @@ class Tools:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             env=env,
-            shell=shell,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -317,6 +306,7 @@ class Tools:
             "cut": was_cut,
             "lines_total": len(output.replace("\r\n", "\n").split("\n")),
             "network_isolated": isolated,
+            "network_mode": mode,
         }
 
     @staticmethod
@@ -330,6 +320,7 @@ class Tools:
 
     # -------------------------------------------------------------------- tools
 
+    # [Tool Calling / File Read] Safely reads worktree text files with line numbers and a 2000-line cap.
     def read_file(
         self,
         path: str,
@@ -378,6 +369,7 @@ class Tools:
         except OSError as exc:
             return self._err(f"could not read {path}: {exc}")
 
+    # [Tool Calling / File Write] Creates a new non-protected file in the worktree and sets dirty=True.
     def create_file(self, path: str, content: str) -> ToolResult:
         try:
             if not isinstance(content, str):
@@ -394,6 +386,8 @@ class Tools:
         except OSError as exc:
             return self._err(f"could not create {path}: {exc}")
 
+    # [Tool Calling / File Edit] Replaces an exact, unique string, returns a unified diff,
+    # and sets dirty=True.
     def edit_file(self, path: str, old_string: str, new_string: str) -> ToolResult:
         try:
             if not isinstance(old_string, str) or not old_string:
@@ -448,6 +442,8 @@ class Tools:
         except OSError as exc:
             return self._err(f"could not edit {path}: {exc}")
 
+    # [Tool Calling / Sandboxed Shell] Checks destructive and network deny-lists before
+    # executing in the worktree, then compares git status to update dirty.
     def bash(self, command: str) -> ToolResult:
         if not isinstance(command, str) or not command.strip():
             return self._err("command must be a non-empty string")
@@ -457,12 +453,12 @@ class Tools:
                     f"blocked by the destructive-command deny-list ({label}): {command}"
                 )
         if not self.config.allow_network:
-            for pattern, label in _NETWORK_PATTERNS:
-                if pattern.search(command):
-                    return self._err(
-                        f"network is disabled for this task ({label}): {command}. "
-                        "Do not install dependencies or fetch from the network."
-                    )
+            reason = netpolicy.denied_reason(command)
+            if reason:
+                return self._err(
+                    f"network is disabled for this task ({reason}): {command}. "
+                    "Do not install dependencies or fetch from the network."
+                )
         before = sandbox.status_porcelain(self.root)
         try:
             result = self._run_shell(command, timeout=BASH_TIMEOUT, apply_network_policy=True)
@@ -480,8 +476,11 @@ class Tools:
         if result["cut"]:
             notes.append(f"output truncated to last {MAX_OUTPUT_LINES} lines")
         if not self.config.allow_network:
+            notes.append(netpolicy.MODE_NOTES[result["network_mode"]])
             notes.append(
-                "network isolated" if result["network_isolated"] else "network blocked only by command deny-list (no OS isolation)"
+                "network policy is not kernel-enforced here; a script file can bypass it"
+                if result["network_mode"] == "deny-list"
+                else "kernel-enforced isolation"
             )
         body = f"{output}\n[{'; '.join(notes)}]" if output else f"[{'; '.join(notes)}]"
         meta = {
@@ -490,9 +489,11 @@ class Tools:
             "output_cut": result["cut"],
             "lines_total": result["lines_total"],
             "network_isolated": result["network_isolated"],
+            "network_mode": result["network_mode"],
         }
         return ToolResult(result["exit_code"] == 0, body, meta)
 
+    # [Agent Loop / Verification Gate] Runs check_command, re-checks protected paths, and clears dirty.
     def verify(self) -> ToolResult:
         try:
             violations = self.protected_violations()
@@ -536,6 +537,8 @@ class Tools:
             },
         )
 
+    # [Agent Loop / Completion Gate] Accepts completion only if verify() passed (exit 0),
+    # no edits occurred afterward (dirty is False), and no protected paths changed.
     def done(self, summary: str) -> ToolResult:
         if not isinstance(summary, str) or not summary.strip():
             return self._err("summary must be a non-empty string")
@@ -566,6 +569,8 @@ class Tools:
 
     # ------------------------------------------------------------------ dispatch
 
+    # [Tool Calling / Boundary] Routes tool calls by name and catches all errors so failures
+    # always return structured {ok, output, meta} text to the model rather than raising.
     def dispatch(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         self.tool_calls += 1
         methods = {

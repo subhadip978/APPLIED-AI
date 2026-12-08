@@ -25,6 +25,8 @@ def _is_within(root: Path, path: Path) -> bool:
         return False
 
 
+# [Sandboxing / Path Containment] Resolves model-supplied paths (following symlinks)
+# and rejects anything escaping the worktree root.
 def resolve_path(root: Path, raw: str) -> Path:
     """Resolve a model-supplied path, rejecting anything outside the root."""
     if not isinstance(raw, str) or not raw.strip():
@@ -53,6 +55,8 @@ def _has_git_component(rel: str) -> bool:
     return any(part.lower() == ".git" for part in rel.split("/"))
 
 
+# [Sandboxing / Protected Paths] Matches relative paths against protected test globs
+# (e.g. *_test.py, *.test.ts, tests/**) to keep test files immutable.
 def is_protected(rel: str, patterns: Iterable[str]) -> bool:
     """Match a relative path against protected patterns (e.g. tests/**)."""
     rel = rel.replace("\\", "/").lstrip("./")
@@ -73,6 +77,7 @@ def is_protected(rel: str, patterns: Iterable[str]) -> bool:
     return False
 
 
+# [Sandboxing / Write Guard] Blocks writes to .git/, harness config, and protected test paths.
 def assert_writable(
     root: Path,
     path: Path,
@@ -101,6 +106,7 @@ def assert_writable(
         )
 
 
+# [Sandboxing / Read Guard] Blocks reading .git/ metadata that may hold credentials.
 def assert_readable(root: Path, path: Path, rel: str) -> None:
     """Refuse to read .git/ (it can hold credentials in remotes/config)."""
     if _has_git_component(rel):
