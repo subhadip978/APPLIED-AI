@@ -1,0 +1,22 @@
+# Copy to config.toml (git-ignored) and edit.
+# The API key is NOT stored here. Set HARNESS_API_KEY (or OPENAI_API_KEY) in
+# the environment; it is never written to disk and never passed to subprocesses.
+
+# Any OpenAI-compatible endpoint.
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+
+max_steps = 25
+token_budget = 200000
+
+# The check the agent must make pass. Exit 0 = pass.
+check_command = "python -m unittest discover -s tests -q"
+
+# Test files the agent must never edit (glob patterns).
+protected_paths = ["*_test.py", "*.test.ts", "tests/**"]
+
+# bash has no network access unless this is true.
+allow_network = false
+
+# Optional: run once before the agent loop, with network allowed.
+install_command = "python -m pip install -r requirements.txt"
