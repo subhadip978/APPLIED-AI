@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import evals, netpolicy, sandbox
 from .config import Config, ConfigError, load_config
+from .instructions import build_instructions_context
 from .loop import Outcome, run_task
 from .tools import Tools
 from .trace import (
@@ -293,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("task", nargs="+", help="task description")
     parser.add_argument("--config", default=None, help="path to config.toml")
+    parser.add_argument("--no-agents-md", action="store_true", help="disable AGENTS.md loader")
+    parser.add_argument("--no-skills", action="store_true", help="disable SKILL.md loader")
     args = parser.parse_args(raw_argv)
     task = " ".join(args.task).strip()
 
@@ -301,6 +304,10 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
+    if args.no_agents_md:
+        config.load_agents_md = False
+    if args.no_skills:
+        config.load_skills = False
 
     try:
         repo = sandbox.repo_root()
@@ -362,13 +369,26 @@ def main(argv: list[str] | None = None) -> int:
         trace_run.update_metadata(branch_or_worktree_path=str(worktree))
         _print_header(config, repo, base, worktree, branch)
 
-        tools = Tools(worktree, config, base)
+        sys_prompt, _, skill_map = build_instructions_context(
+            worktree,
+            config,
+            step_limit=config.max_steps,
+            trace_run=trace_run,
+        )
+        tools = Tools(worktree, config, base, skills=skill_map)
         outcome = Outcome(False, "not started")
         harness_err = False
 
         try:
             from .llm import LLM
-            outcome = run_task(task, config, tools, LLM(config), trace_run)
+            outcome = run_task(
+                task,
+                config,
+                tools,
+                LLM(config),
+                trace_run,
+                system_override=sys_prompt,
+            )
         except KeyboardInterrupt:
             outcome = Outcome(False, "interrupted", stopped_by="interrupted")
             harness_err = True

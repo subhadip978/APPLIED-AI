@@ -11,7 +11,7 @@ from . import sandbox
 from .config import Config
 from .errors import LLMError
 from .prompts import system_prompt
-from .tools import TOOL_SCHEMAS, ToolResult, Tools
+from .tools import ToolResult, Tools, tool_schemas
 
 if TYPE_CHECKING:
     from .llm import LLM
@@ -189,8 +189,9 @@ def run_task(
 
         out(f"\n--- turn {steps + 1}/{step_limit} ---")
         t0 = time.perf_counter()
+        schemas = tool_schemas(include_load_skill=config.load_skills and bool(tools.skills))
         try:
-            message, usage = llm.chat(messages, TOOL_SCHEMAS)
+            message, usage = llm.chat(messages, schemas)
         except LLMError as exc:
             return _stop(
                 "api_error",

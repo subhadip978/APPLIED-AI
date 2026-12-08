@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from . import sandbox
 from .config import Config, DEFAULT_PROTECTED_PATHS
+from .instructions import build_instructions_context
 from .loop import Outcome, run_task
 from .tools import Tools, VERIFY_TIMEOUT
 from .trace import (
@@ -539,14 +540,23 @@ def run_eval_suite(
                             )
                             continue
 
-                    tools = Tools(worktree, t_cfg, task.base_commit)
                     sys_override = None
+                    skill_map: dict[str, Any] = {}
                     if system_prompt_builder is not None:
                         sys_override, agents_hash = system_prompt_builder(
                             t_cfg, worktree, db, run_trace
                         )
                         if agents_hash is not None:
                             run_trace.update_metadata(agents_md_hash=agents_hash)
+                    else:
+                        sys_override, _, skill_map = build_instructions_context(
+                            worktree,
+                            t_cfg,
+                            step_limit=t_cfg.max_steps,
+                            trace_run=run_trace,
+                            out=out,
+                        )
+                    tools = Tools(worktree, t_cfg, task.base_commit, skills=skill_map)
 
                     if llm_factory is None:
                         from .llm import LLM

@@ -161,6 +161,25 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
 ]
 
+LOAD_SKILL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "load_skill",
+        "description": "Load the full SKILL.md instructions for a listed skill by name.",
+        "parameters": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    },
+}
+
+
+def tool_schemas(include_load_skill: bool = False) -> list[dict[str, Any]]:
+    if include_load_skill:
+        return [*TOOL_SCHEMAS, LOAD_SKILL_SCHEMA]
+    return list(TOOL_SCHEMAS)
+
 
 def _truncate(text: str, limit: int = MAX_OUTPUT_LINES) -> tuple[str, bool]:
     lines = text.replace("\r\n", "\n").split("\n")
@@ -218,10 +237,17 @@ def _kill_tree(proc: subprocess.Popen[str]) -> None:
 # [Tool Calling & Guardrails] Implements the 6 model-facing tools with path containment,
 # dirty-state tracking, and code-enforced verify/done completion gates.
 class Tools:
-    def __init__(self, root: Path, config: Config, base_commit: str) -> None:
+    def __init__(
+        self,
+        root: Path,
+        config: Config,
+        base_commit: str,
+        skills: dict[str, Any] | None = None,
+    ) -> None:
         self.root = root
         self.config = config
         self.base_commit = base_commit
+        self.skills = dict(skills) if skills is not None else {}
         self.dirty = False
         self.last_verify: dict[str, Any] | None = None
         self.done_accepted = False
@@ -575,13 +601,27 @@ class Tools:
         self.summary = summary.strip()
         return self._ok(f"task complete: {self.summary}")
 
+    # [Tool Calling / Skills] Returns the full SKILL.md body for a discovered skill.
+    def load_skill(self, name: str) -> ToolResult:
+        if not self.config.load_skills:
+            return self._err("skills loading is disabled")
+        if not isinstance(name, str) or not name.strip():
+            return self._err("name must be a non-empty string")
+        key = name.strip()
+        spec = self.skills.get(key)
+        if spec is None:
+            avail = ", ".join(sorted(self.skills)) or "(none)"
+            return self._err(f"unknown skill: {key}. Available: {avail}")
+        rel = relative_posix(self.root, spec.path)
+        return self._ok(spec.body, name=spec.name, path=rel)
+
     # ------------------------------------------------------------------ dispatch
 
     # [Tool Calling / Boundary] Routes tool calls by name and catches all errors so failures
     # always return structured {ok, output, meta} text to the model rather than raising.
     def dispatch(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         self.tool_calls += 1
-        methods = {
+        methods: dict[str, Any] = {
             "read_file": self.read_file,
             "create_file": self.create_file,
             "edit_file": self.edit_file,
@@ -589,6 +629,8 @@ class Tools:
             "verify": self.verify,
             "done": self.done,
         }
+        if self.config.load_skills:
+            methods["load_skill"] = self.load_skill
         method = methods.get(name)
         if method is None:
             return self._err(f"unknown tool: {name}")
