@@ -226,6 +226,19 @@ def _run_eval_command(argv: list[str]) -> int:
             print(evals.format_eval_report(row, totals))
         return 0
 
+    if argv and argv[0] == "suggest":
+        p = argparse.ArgumentParser(prog="python -m harness eval suggest")
+        p.add_argument("--repo", required=True, help="path to git repository to scan")
+        p.add_argument("--limit", type=int, default=10, help="max candidates to print")
+        args = p.parse_args(argv[1:])
+        try:
+            candidates = evals.suggest_candidates(Path(args.repo), limit=args.limit)
+        except (evals.EvalError, RuntimeError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(evals.format_suggested_candidates(candidates))
+        return 0
+
     p = argparse.ArgumentParser(prog="python -m harness eval")
     p.add_argument("--k", type=int, default=3)
     p.add_argument("--only", default=None)

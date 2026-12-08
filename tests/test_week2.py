@@ -380,6 +380,30 @@ class Week2Tests(unittest.TestCase):
         self.assertIn("within noise", out)
         self.assertIn("pass^3", out)
 
+    def test_eval_suggest_prints_candidates_without_writing_files(self):
+        repo = self.root / "suggest_repo"
+        repo.mkdir()
+        base = init_broken_repo(repo)
+        (repo / "src.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        (repo / "tests" / "test_src.py").write_text(
+            "import unittest\nfrom src import add\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_add(self):\n"
+            "        self.assertEqual(add(2, 3), 5)\n"
+            "        self.assertEqual(add(0, 0), 0)\n",
+            encoding="utf-8",
+        )
+        sandbox.git(repo, "add", "-A")
+        sandbox.git(repo, "commit", "-q", "-m", "fix: add returns sum instead of difference")
+
+        candidates = evals.suggest_candidates(repo, limit=5)
+        self.assertEqual(len(candidates), 1)
+        c = candidates[0]
+        self.assertEqual(c["base_commit"], base)
+        self.assertIn("tests/test_src.py", c["check_command"])
+        self.assertIn("+    return a + b", c["reference_patch"])
+        self.assertFalse((repo / "evals").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

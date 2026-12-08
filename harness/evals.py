@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import secrets
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ from . import sandbox
 from .config import Config, DEFAULT_PROTECTED_PATHS
 from .instructions import build_instructions_context
 from .loop import Outcome, run_task
+from .paths import is_protected
 from .tools import Tools, VERIFY_TIMEOUT
 from .trace import (
     TraceDB,
@@ -701,3 +703,93 @@ def compare_eval_rows(eval_a: dict[str, Any], eval_b: dict[str, Any]) -> str:
         _num_line("setup failures", "setup_failures", "d"),
     ]
     return "\n".join(lines)
+
+
+_BUGFIX_RE = re.compile(r"\b(?:fix(?:es|ed|ing)?|bug|revert|regression)\b", re.IGNORECASE)
+
+
+def _suggest_check_command(test_files: list[str]) -> str:
+    first = test_files[0]
+    if first.endswith(".py"):
+        return f"python -m unittest {first}"
+    if first.endswith((".test.ts", ".test.js", ".spec.ts", ".spec.js")):
+        return f"npm test -- {first}"
+    return first
+
+
+# [Eval / Suggest] Scans git history for bug-fix commits touching both source and tests.
+def suggest_candidates(
+    repo_path: Path,
+    *,
+    limit: int = 10,
+    max_commits: int = 200,
+    protected_patterns: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Print-only candidate scanner: never writes task directories."""
+    patterns = protected_patterns or list(DEFAULT_PROTECTED_PATHS)
+    root = sandbox.repo_root(repo_path)
+    log = sandbox.git(
+        root,
+        "log",
+        f"-n{max_commits}",
+        "--no-merges",
+        "--format=%H%x00%P%x00%s",
+        check=False,
+    )
+    if log.returncode != 0:
+        raise EvalError(f"git log failed in {root}: {log.stderr.strip()}")
+
+    candidates: list[dict[str, Any]] = []
+    for line in log.stdout.splitlines():
+        parts = line.split("\x00", 2)
+        if len(parts) != 3:
+            continue
+        sha, parents_raw, subject = parts
+        parents = parents_raw.split()
+        if len(parents) != 1 or not _BUGFIX_RE.search(subject):
+            continue
+        parent = parents[0]
+        diff_names = sandbox.git(root, "diff", "--name-only", parent, sha, check=False)
+        changed = [p.strip() for p in diff_names.stdout.splitlines() if p.strip()]
+        test_files = [p for p in changed if is_protected(p, patterns)]
+        source_files = [p for p in changed if not is_protected(p, patterns)]
+        if not test_files or not source_files:
+            continue
+        patch_proc = sandbox.git(
+            root, "diff", "--binary", parent, sha, "--", *source_files, check=False
+        )
+        candidates.append(
+            {
+                "commit": sha,
+                "subject": subject,
+                "base_commit": parent,
+                "source_files": source_files,
+                "test_files": test_files,
+                "check_command": _suggest_check_command(test_files),
+                "reference_patch": patch_proc.stdout,
+            }
+        )
+        if len(candidates) >= limit:
+            break
+    return candidates
+
+
+def format_suggested_candidates(candidates: list[dict[str, Any]]) -> str:
+    if not candidates:
+        return "No bug-fix commits touching both source and test files found."
+    chunks: list[str] = []
+    for idx, c in enumerate(candidates, 1):
+        chunks.append(
+            "\n".join(
+                [
+                    f"=== Candidate {idx}: {c['commit'][:12]} — {c['subject']} ===",
+                    f"candidate base_commit:   {c['base_commit']}",
+                    f"candidate check_command: {c['check_command']}",
+                    f"changed tests:           {', '.join(c['test_files'])}",
+                    f"changed source:          {', '.join(c['source_files'])}",
+                    "candidate reference.patch (source changes only):",
+                    c["reference_patch"].rstrip(),
+                ]
+            )
+        )
+    return "\n\n".join(chunks)
