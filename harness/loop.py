@@ -189,7 +189,8 @@ def run_task(
 
         out(f"\n--- turn {steps + 1}/{step_limit} ---")
         t0 = time.perf_counter()
-        schemas = tool_schemas(include_load_skill=config.load_skills and bool(tools.skills))
+        include_load_skill = config.load_skills and bool(tools.skills)
+        schemas = tool_schemas(include_load_skill=include_load_skill)
         try:
             message, usage = llm.chat(messages, schemas)
         except LLMError as exc:
@@ -230,7 +231,7 @@ def run_task(
         _trace_assistant(transcript, message, step_prompt, step_completion, llm_ms)
 
         suffix = " (estimated)" if estimated else ""
-        out(f"tokens: {tokens}/{budget_text(config)}{suffix}")
+        out(f"tokens: {tokens}/{config.token_budget}{suffix}")
 
         calls = message.get("tool_calls") or []
         if not calls:
@@ -308,10 +309,6 @@ def run_task(
                     stopped_by="done",
                     last_message=last_message,
                 )
-
-
-def budget_text(config: Config) -> str:
-    return str(config.token_budget)
 
 
 # [Agent Loop] Emits a structured status summary when a cap, API error, or stall stops the run.

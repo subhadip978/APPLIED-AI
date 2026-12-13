@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import os
 import secrets
-import shutil
-import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -40,27 +37,12 @@ def _task_id() -> str:
 # network enabled before starting the isolated agent loop.
 def _run_install(command: str, repo: Path) -> int:
     """Dependency install: separate step, before the loop, network allowed."""
-    bash = shutil.which("bash")
-    if bash:
-        argv: list[str] = [bash, "-c", command]
-    else:
-        argv = [command]
     print(f"[install] {command}")
-    proc = subprocess.run(
-        argv,
-        cwd=str(repo),
-        env=os.environ.copy(),
-        shell=not bash and os.name == "nt",
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    output = (proc.stdout or "") + (proc.stderr or "")
+    exit_code, output = sandbox.run_install_command(command, repo)
     if output.strip():
         print("\n".join(output.strip().splitlines()[-20:]))
-    print(f"[install] exit {proc.returncode}")
-    return proc.returncode
+    print(f"[install] exit {exit_code}")
+    return exit_code
 
 
 def _print_header(config: Config, repo: Path, base: str, worktree: Path, branch: str) -> None:
@@ -343,7 +325,10 @@ def main(argv: list[str] | None = None) -> int:
     task_id = _task_id()
     runs_dir = repo / "runs"
     runs_dir.mkdir(exist_ok=True)
-    trace_db_path = str((repo / config.trace_db) if not Path(config.trace_db).is_absolute() else Path(config.trace_db))
+    if Path(config.trace_db).is_absolute():
+        trace_db_path = str(Path(config.trace_db))
+    else:
+        trace_db_path = str(repo / config.trace_db)
     harness_sha = _harness_git_sha()
 
     with TraceDB(trace_db_path) as trace_db:

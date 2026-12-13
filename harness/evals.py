@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
 import secrets
-import shutil
-import subprocess
 import tempfile
 import tomllib
 from dataclasses import dataclass, field
@@ -61,26 +60,6 @@ def _run_id(task_id: str, attempt: int) -> str:
 
 def _is_git_url(spec: str) -> bool:
     return "://" in spec or spec.startswith("git@")
-
-
-def _run_install_in(command: str, workdir: Path) -> int:
-    bash = shutil.which("bash")
-    argv = [bash, "-c", command] if bash else [command]
-    proc = subprocess.run(
-        argv,
-        cwd=str(workdir),
-        shell=not bash and os_is_windows(),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    return proc.returncode
-
-
-def os_is_windows() -> bool:
-    import os
-    return os.name == "nt"
 
 
 def load_task(task_dir: Path) -> EvalTask:
@@ -241,7 +220,7 @@ def validate_task(
 
         try:
             if task.install_command:
-                rc = _run_install_in(task.install_command, wt_path)
+                rc, _output = sandbox.run_install_command(task.install_command, wt_path)
                 if rc != 0:
                     return False, f"install_command failed (exit {rc})"
 
@@ -338,7 +317,10 @@ def _aggregate_totals(
         t_steps = sum(r["steps"] or 0 for r in t_runs)
         t_tokens = sum((r["prompt_tokens"] or 0) + (r["completion_tokens"] or 0) for r in t_runs)
         priced = [r["cost_usd"] for r in t_runs if r["cost_usd"] is not None]
-        t_cost = sum(priced) if len(priced) == len(t_runs) and priced else (sum(priced) if priced else None)
+        if priced:
+            t_cost = sum(priced)
+        else:
+            t_cost = None
         failures: dict[str, int] = {}
         for r in t_runs:
             ft = r["failure_type"] or r["status"]
@@ -473,11 +455,10 @@ def run_eval_suite(
             out(f"[validate] {task.task_id}: INVALID ({reason}) — skipped")
 
     eval_id = _eval_id()
-    db_path = (
-        workspace_root / base_config.trace_db
-        if not Path(base_config.trace_db).is_absolute()
-        else Path(base_config.trace_db)
-    )
+    if Path(base_config.trace_db).is_absolute():
+        db_path = Path(base_config.trace_db)
+    else:
+        db_path = workspace_root / base_config.trace_db
 
     with TraceDB(db_path) as db:
         db.start_eval(
@@ -524,7 +505,7 @@ def run_eval_suite(
 
                     if task.install_command:
                         try:
-                            rc = _run_install_in(task.install_command, worktree)
+                            rc, _output = sandbox.run_install_command(task.install_command, worktree)
                         except OSError as exc:
                             run_trace.finish(
                                 status="failure",
@@ -647,9 +628,7 @@ def run_eval_suite(
                         reason=f"{type(exc).__name__}: {exc}",
                     )
                 finally:
-                    if is_temp_clone and tmp_clone_dir is not None:
-                        tmp_clone_dir.cleanup()
-                    elif tmp_clone_dir is not None:
+                    if tmp_clone_dir is not None:
                         tmp_clone_dir.cleanup()
 
         run_rows = db.get_runs_for_eval(eval_id)
@@ -662,8 +641,6 @@ def run_eval_suite(
 
 def compare_eval_rows(eval_a: dict[str, Any], eval_b: dict[str, Any]) -> str:
     """Render side-by-side comparison between two eval_runs records."""
-    import json
-
     ta = json.loads(eval_a["totals"] or "{}")
     tb = json.loads(eval_b["totals"] or "{}")
     n_tasks = max(ta.get("total_tasks", 0), tb.get("total_tasks", 0), 1)

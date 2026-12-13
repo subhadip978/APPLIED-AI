@@ -83,6 +83,32 @@ def apply_patch(root: Path, patch_path: Path) -> None:
     git(root, "apply", "--whitespace=nowarn", str(patch_path.resolve()))
 
 
+def run_install_command(command: str, cwd: Path) -> tuple[int, str]:
+    """Run an install command and return (exit_code, combined_output).
+
+    Shared by the single-task CLI and the eval runner so both run the
+    install step the same way. The caller decides what to print.
+    """
+    bash = shutil.which("bash")
+    if bash:
+        argv = [bash, "-c", command]
+        use_shell = False
+    else:
+        argv = [command]
+        use_shell = os.name == "nt"
+    proc = subprocess.run(
+        argv,
+        cwd=str(cwd),
+        shell=use_shell,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    output = (proc.stdout or "") + (proc.stderr or "")
+    return proc.returncode, output
+
+
 # [Sandboxing / Eval Hardening] Restores protected files from base_commit and deletes
 # untracked protected files so bash tampering cannot affect final eval scoring.
 def restore_protected_paths(

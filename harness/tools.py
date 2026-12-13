@@ -511,11 +511,12 @@ class Tools:
             notes.append(f"output truncated to last {MAX_OUTPUT_LINES} lines")
         if not self.config.allow_network:
             notes.append(netpolicy.MODE_NOTES[result["network_mode"]])
-            notes.append(
-                "network policy is not kernel-enforced here; a script file can bypass it"
-                if result["network_mode"] == "deny-list"
-                else "kernel-enforced isolation"
-            )
+            if result["network_mode"] == "deny-list":
+                notes.append(
+                    "network policy is not kernel-enforced here; a script file can bypass it"
+                )
+            else:
+                notes.append("kernel-enforced isolation")
         body = f"{output}\n[{'; '.join(notes)}]" if output else f"[{'; '.join(notes)}]"
         meta = {
             "exit_code": result["exit_code"],
