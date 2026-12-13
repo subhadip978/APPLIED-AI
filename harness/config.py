@@ -14,6 +14,10 @@ from pathlib import Path
 DEFAULT_PROTECTED_PATHS = ["*_test.py", "*.test.ts", "tests/**"]
 DEFAULT_TRACE_DB = "runs/traces.db"
 API_KEY_ENV_NAMES = ("HARNESS_API_KEY", "OPENAI_API_KEY")
+# Settings that may also come from a local .env file in the working
+# directory (usually the repo root, next to config.toml). Real environment
+# variables always win over .env values.
+DOTENV_KEYS = API_KEY_ENV_NAMES + ("HARNESS_BASE_URL", "HARNESS_MODEL", "HARNESS_TOKEN_BUDGET")
 
 
 class ConfigError(Exception):
@@ -85,12 +89,42 @@ def _parse_prices(raw: object) -> dict[str, tuple[float, float]]:
     return parsed
 
 
+def _load_dotenv(path: Path = Path(".env")) -> None:
+    """Load KEY=value lines from a local .env file into the environment.
+
+    Only the names in DOTENV_KEYS are loaded, and only when the variable is
+    not already set in the real environment. Blank lines, comments, and
+    malformed lines are skipped. A missing or unreadable file is ignored,
+    so behaviour is exactly as before when no .env exists.
+    """
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key in DOTENV_KEYS and key not in os.environ:
+            os.environ[key] = value
+
+
 def load_config(
     path: str | os.PathLike[str] | None = None,
     *,
     require_api_key: bool = True,
 ) -> Config:
     """Read config.toml (or an explicit path) and merge environment overrides."""
+    _load_dotenv()
     candidate = Path(path) if path is not None else Path("config.toml")
     if not candidate.is_file():
         raise ConfigError(

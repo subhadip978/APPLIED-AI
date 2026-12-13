@@ -1,6 +1,8 @@
 # Copy to config.toml (git-ignored) and edit.
 # The API key is NOT stored here. Set HARNESS_API_KEY (or OPENAI_API_KEY) in
 # the environment; it is never written to disk and never passed to subprocesses.
+# A local .env file in this directory (git-ignored) may set those same
+# variables; real environment variables always win over .env values.
 
 # Any OpenAI-compatible endpoint.
 base_url = "https://api.openai.com/v1"
