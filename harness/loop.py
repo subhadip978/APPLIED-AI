@@ -169,6 +169,98 @@ def _trace_tool(
         )
 
 
+# [Agent Loop / Resume] Rebuilds loop messages and counters from stored trace
+# steps so an interrupted run can continue. Tool meta is not stored in steps
+# (only output text and exit code), so reconstructed tool messages carry
+# meta={"exit_code": ...} when present. Full originals stay in the trace DB.
+def build_resume_state(steps: list[dict[str, Any]]) -> dict[str, Any]:
+    """Rebuild messages/state for run_task(resume_state=...) from trace steps."""
+    messages: list[dict[str, Any]] = []
+    pending_ids: list[str] = []
+    step_count = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+    estimated = False
+    nudged = False
+    user_seen = 0
+    protected_attempts = 0
+    consecutive = 0
+    had_repeated = False
+    for step in steps:
+        kind = step.get("kind")
+        output = step.get("output_text") or ""
+        if kind == "system" and step.get("tool") == "instructions":
+            continue
+        if kind == "system" and step.get("tool") != "user":
+            if not messages:
+                messages.append({"role": "system", "content": output})
+            continue
+        if kind == "system" and step.get("tool") == "user":
+            user_seen += 1
+            if user_seen > 1:
+                nudged = True
+            messages.append({"role": "user", "content": output})
+            continue
+        if kind == "assistant":
+            step_count += 1
+            if step.get("prompt_tokens") is None or step.get("completion_tokens") is None:
+                estimated = True
+            prompt_tokens += int(step.get("prompt_tokens") or 0)
+            completion_tokens += int(step.get("completion_tokens") or 0)
+            message: dict[str, Any] = {"role": "assistant", "content": output}
+            calls: list[Any] = []
+            raw_calls = step.get("input_json") or ""
+            if raw_calls:
+                try:
+                    parsed = json.loads(raw_calls)
+                except json.JSONDecodeError:
+                    parsed = []
+                if isinstance(parsed, list):
+                    calls = parsed
+            if calls:
+                message["tool_calls"] = calls
+                for call in calls:
+                    if isinstance(call, dict) and call.get("id"):
+                        pending_ids.append(call["id"])
+            messages.append(message)
+            continue
+        if kind == "tool":
+            ok_value = step.get("ok")
+            ok = bool(ok_value) if ok_value is not None else True
+            meta: dict[str, Any] = {}
+            if step.get("exit_code") is not None:
+                meta["exit_code"] = int(step["exit_code"])
+            content_obj = {"ok": ok, "output": output, "meta": meta}
+            call_id = pending_ids.pop(0) if pending_ids else ""
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": json.dumps(content_obj, ensure_ascii=False),
+                }
+            )
+            if not ok and "is a protected path (test files are protected)" in output:
+                protected_attempts += 1
+            if ok:
+                consecutive = 0
+            else:
+                consecutive += 1
+                if consecutive >= 3:
+                    had_repeated = True
+    return {
+        "messages": messages,
+        "steps": step_count,
+        "tokens": prompt_tokens + completion_tokens,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "estimated": estimated,
+        "nudged": nudged,
+        "protected_edit_attempts": protected_attempts,
+        "consecutive_rejections": consecutive,
+        "had_repeated_rejections": had_repeated,
+    }
+
+
 # [Agent Loop] Core single-pass ReAct loop:
 #   system prompt + task -> LLM.chat() -> sequential tool dispatch -> tool messages.
 # Enforces max_steps and token_budget, nudges once on an empty turn, and exits
@@ -182,26 +274,39 @@ def run_task(
     out: Callable[[str], None] = print,
     max_steps: int | None = None,
     system_override: str | None = None,
+    resume_state: dict[str, Any] | None = None,
 ) -> Outcome:
     step_limit = max_steps or config.max_steps
-    sys_content = (
-        system_override
-        if system_override is not None
-        else system_prompt(config, str(tools.root), step_limit, config.token_budget)
-    )
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": sys_content},
-        {"role": "user", "content": task},
-    ]
-    _trace_system(transcript, sys_content)
-    _trace_user(transcript, task)
-
-    steps = 0
-    tokens = 0
-    prompt_tokens = 0
-    completion_tokens = 0
-    estimated = False
-    nudged = False
+    if resume_state is not None:
+        # Continue a previous run: messages/counters come from the trace.
+        # The original system/user steps are already recorded, so do not
+        # trace them again. Tools state (dirty/last_verify) is rebuilt by
+        # the caller; last_verify starts empty so done needs a fresh verify.
+        messages = [dict(m) for m in resume_state["messages"]]
+        steps = int(resume_state["steps"])
+        tokens = int(resume_state["tokens"])
+        prompt_tokens = int(resume_state["prompt_tokens"])
+        completion_tokens = int(resume_state["completion_tokens"])
+        estimated = bool(resume_state["estimated"])
+        nudged = bool(resume_state["nudged"])
+    else:
+        sys_content = (
+            system_override
+            if system_override is not None
+            else system_prompt(config, str(tools.root), step_limit, config.token_budget)
+        )
+        messages = [
+            {"role": "system", "content": sys_content},
+            {"role": "user", "content": task},
+        ]
+        _trace_system(transcript, sys_content)
+        _trace_user(transcript, task)
+        steps = 0
+        tokens = 0
+        prompt_tokens = 0
+        completion_tokens = 0
+        estimated = False
+        nudged = False
     last_message = ""
 
     while True:

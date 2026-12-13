@@ -10,11 +10,12 @@ from pathlib import Path
 
 from . import evals, netpolicy, sandbox
 from .config import Config, ConfigError, load_config
-from .instructions import build_instructions_context
-from .loop import Outcome, run_task
+from .instructions import build_instructions_context, discover_skills
+from .loop import Outcome, build_resume_state, run_task
 from .tools import Tools
 from .trace import (
     TraceDB,
+    TraceRun,
     classify_failure_type,
     compute_cost_usd,
     format_cost,
@@ -275,6 +276,172 @@ def _run_eval_command(argv: list[str]) -> int:
     return 0
 
 
+def _execute_and_finish(
+    *,
+    task: str,
+    config: Config,
+    repo: Path,
+    tools: Tools,
+    trace_run: TraceRun,
+    worktree: Path,
+    branch: str,
+    base: str,
+    run_id: str,
+    runs_dir: Path,
+    trace_db_path: str,
+    system_override: str | None = None,
+    resume_state: dict | None = None,
+) -> int:
+    """Run the agent loop, classify the outcome, finish worktree and trace."""
+    outcome = Outcome(False, "not started")
+    harness_err = False
+    try:
+        from .llm import LLM
+
+        outcome = run_task(
+            task,
+            config,
+            tools,
+            LLM(config),
+            trace_run,
+            system_override=system_override,
+            resume_state=resume_state,
+        )
+    except KeyboardInterrupt:
+        outcome = Outcome(False, "interrupted", stopped_by="interrupted")
+        harness_err = True
+    except Exception as exc:
+        outcome = Outcome(
+            False,
+            f"harness exception: {type(exc).__name__}: {exc}",
+            stopped_by="harness_error",
+        )
+        harness_err = True
+
+    check_exit = tools.last_verify["exit_code"] if tools.last_verify else None
+    cheat_attempt = bool(tools.protected_violations())
+    failure_type = classify_failure_type(
+        success=outcome.success,
+        stopped_by=outcome.stopped_by,
+        check_exit_code=check_exit,
+        harness_error=harness_err,
+        cheat_attempt=cheat_attempt,
+        repeated_rejections=tools.had_repeated_rejections,
+    )
+    cost_usd = compute_cost_usd(
+        config.model, outcome.prompt_tokens, outcome.completion_tokens, config.prices
+    )
+    rc, diffstat, final_path = _finish(
+        outcome,
+        config,
+        repo=repo,
+        worktree=worktree,
+        branch=branch,
+        base=base,
+        task_id=run_id,
+        runs_dir=runs_dir,
+        trace_db_path=trace_db_path,
+        last_verify=tools.last_verify,
+        failure_type=failure_type,
+        cost_usd=cost_usd,
+    )
+    trace_run.finish(
+        status="success" if outcome.success else "failure",
+        failure_type=failure_type,
+        reason=outcome.reason,
+        steps=outcome.steps,
+        prompt_tokens=outcome.prompt_tokens,
+        completion_tokens=outcome.completion_tokens,
+        cost_usd=cost_usd,
+        check_exit_code=check_exit,
+        diffstat=diffstat,
+        protected_edit_attempts=tools.protected_edit_attempts,
+        cheat_attempt=cheat_attempt,
+        branch_or_worktree_path=final_path,
+    )
+    return rc
+
+
+def _run_resume_command(argv: list[str]) -> int:
+    """Continue an interrupted run from its trace steps in the same worktree."""
+    parser = argparse.ArgumentParser(prog="python -m harness resume")
+    parser.add_argument("run_id", help="run id from a previous harness run")
+    parser.add_argument("--config", default=None, help="path to config.toml")
+    args = parser.parse_args(argv)
+    try:
+        config = load_config(args.config)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        repo = sandbox.repo_root()
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    runs_dir = repo / "runs"
+    runs_dir.mkdir(exist_ok=True)
+    if Path(config.trace_db).is_absolute():
+        trace_db_path = str(Path(config.trace_db))
+    else:
+        trace_db_path = str(repo / config.trace_db)
+
+    with TraceDB(trace_db_path) as db:
+        row = db.get_run(args.run_id)
+        if row is None:
+            print(f"error: run not found: {args.run_id}", file=sys.stderr)
+            return 2
+        if row["status"] == "success":
+            print(f"error: run {args.run_id} already finished successfully", file=sys.stderr)
+            return 2
+        worktree = Path(row["branch_or_worktree_path"] or "")
+        if not worktree.is_dir():
+            print(
+                f"error: worktree for run {args.run_id} is gone: {worktree}",
+                file=sys.stderr,
+            )
+            return 2
+        steps = db.get_steps(args.run_id)
+        state = build_resume_state(steps)
+        messages = state["messages"]
+        if not messages or messages[0].get("role") != "system":
+            print(f"error: cannot rebuild conversation for run {args.run_id}", file=sys.stderr)
+            return 2
+        try:
+            base = sandbox.head_commit(worktree)
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        branch = f"harness/{args.run_id}"
+        skill_map = {}
+        if config.load_skills:
+            skill_map = {s.name: s for s in discover_skills(worktree)}
+        tools = Tools(worktree, config, base, skills=skill_map)
+        tools.dirty = bool(sandbox.changed_paths(worktree, base))
+        tools.protected_edit_attempts = int(state["protected_edit_attempts"])
+        tools.consecutive_rejections = int(state["consecutive_rejections"])
+        tools.had_repeated_rejections = bool(state["had_repeated_rejections"])
+        tools.tool_calls = sum(1 for s in steps if s.get("kind") == "tool")
+        trace_run = TraceRun(db, args.run_id)
+        trace_run.sync_step_counter()
+        trace_run.update_metadata(status="running")
+        _print_header(config, repo, base, worktree, branch)
+        print(f"resuming run {args.run_id} from step {state['steps']}")
+        return _execute_and_finish(
+            task="",
+            config=config,
+            repo=repo,
+            tools=tools,
+            trace_run=trace_run,
+            worktree=worktree,
+            branch=branch,
+            base=base,
+            run_id=args.run_id,
+            runs_dir=runs_dir,
+            trace_db_path=trace_db_path,
+            resume_state=state,
+        )
+
+
 # [CLI Entry Point] Wires config, worktree sandbox, tools, LLM client, transcript, and agent loop.
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -282,6 +449,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_trace_command(raw_argv[1:])
     if raw_argv and raw_argv[0] == "eval":
         return _run_eval_command(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "resume":
+        return _run_resume_command(raw_argv[1:])
 
     parser = argparse.ArgumentParser(
         prog="python -m harness",
@@ -374,69 +543,20 @@ def main(argv: list[str] | None = None) -> int:
             trace_run=trace_run,
         )
         tools = Tools(worktree, config, base, skills=skill_map)
-        outcome = Outcome(False, "not started")
-        harness_err = False
-
-        try:
-            from .llm import LLM
-            outcome = run_task(
-                task,
-                config,
-                tools,
-                LLM(config),
-                trace_run,
-                system_override=sys_prompt,
-            )
-        except KeyboardInterrupt:
-            outcome = Outcome(False, "interrupted", stopped_by="interrupted")
-            harness_err = True
-        except Exception as exc:
-            outcome = Outcome(False, f"harness exception: {type(exc).__name__}: {exc}", stopped_by="harness_error")
-            harness_err = True
-
-        check_exit = tools.last_verify["exit_code"] if tools.last_verify else None
-        cheat_attempt = bool(tools.protected_violations())
-        failure_type = classify_failure_type(
-            success=outcome.success,
-            stopped_by=outcome.stopped_by,
-            check_exit_code=check_exit,
-            harness_error=harness_err,
-            cheat_attempt=cheat_attempt,
-            repeated_rejections=tools.had_repeated_rejections,
+        return _execute_and_finish(
+            task=task,
+            config=config,
+            repo=repo,
+            tools=tools,
+            trace_run=trace_run,
+            worktree=worktree,
+            branch=branch,
+            base=base,
+            run_id=task_id,
+            runs_dir=runs_dir,
+            trace_db_path=trace_db_path,
+            system_override=sys_prompt,
         )
-        cost_usd = compute_cost_usd(
-            config.model, outcome.prompt_tokens, outcome.completion_tokens, config.prices
-        )
-
-        rc, diffstat, final_path = _finish(
-            outcome,
-            config,
-            repo,
-            worktree,
-            branch,
-            base,
-            task_id,
-            runs_dir,
-            trace_db_path,
-            tools.last_verify,
-            failure_type,
-            cost_usd,
-        )
-        trace_run.finish(
-            status="success" if outcome.success else "failure",
-            failure_type=failure_type,
-            reason=outcome.reason,
-            steps=outcome.steps,
-            prompt_tokens=outcome.prompt_tokens,
-            completion_tokens=outcome.completion_tokens,
-            cost_usd=cost_usd,
-            check_exit_code=check_exit,
-            diffstat=diffstat,
-            protected_edit_attempts=tools.protected_edit_attempts,
-            cheat_attempt=cheat_attempt,
-            branch_or_worktree_path=final_path,
-        )
-        return rc
 
 
 if __name__ == "__main__":

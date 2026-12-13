@@ -22,26 +22,38 @@ class LLM:
 
     # [Tool Calling] Sends messages + TOOL_SCHEMAS with retry backoff and normalizes
     # the assistant response (content + tool_calls) and token usage for the loop.
+    # Models are tried in order: config.model, then config.fallback_models.
+    # Permanent errors (400/401/404, e.g. a deprecated model) move straight to
+    # the next model; transient errors retry with backoff on the same model.
     def chat(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        models: list[str] = []
+        for name in [self.config.model, *self.config.fallback_models]:
+            if name and name not in models:
+                models.append(name)
         last_error: Exception | None = None
-        for attempt in range(RETRIES):
-            try:
-                response = self.client.chat.completions.create(
-                    model=self.config.model,
-                    messages=messages,  # type: ignore[arg-type]
-                    tools=tools,  # type: ignore[arg-type]
-                    tool_choice="auto",
-                )
-            except Exception as exc:  # transient HTTP/connection errors
-                last_error = exc
-                if attempt < RETRIES - 1:
+        for model in models:
+            choice = None
+            for attempt in range(RETRIES):
+                try:
+                    response = self.client.chat.completions.create(
+                        model=model,
+                        messages=messages,  # type: ignore[arg-type]
+                        tools=tools,  # type: ignore[arg-type]
+                        tool_choice="auto",
+                    )
+                    choice = response.choices[0]
+                except Exception as exc:  # transient HTTP/connection errors
+                    last_error = exc
+                    status = getattr(exc, "status_code", None)
+                    if status in (400, 401, 404) or attempt == RETRIES - 1:
+                        break
                     time.sleep(RETRY_DELAYS[attempt])
                     continue
-                raise LLMError(f"{type(exc).__name__}: {exc}") from exc
-
-            choice = response.choices[0]
+                break
+            if choice is None:
+                continue
             message = choice.message
             out: dict[str, Any] = {"role": "assistant", "content": message.content or ""}
             if message.tool_calls:
@@ -64,4 +76,6 @@ class LLM:
                     "total_tokens": response.usage.total_tokens,
                 }
             return out, usage
-        raise LLMError(str(last_error))
+        if last_error is not None:
+            raise LLMError(f"{type(last_error).__name__}: {last_error}") from last_error
+        raise LLMError("no model was configured")

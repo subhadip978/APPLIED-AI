@@ -194,6 +194,7 @@ def _task_config(base_config: Config, task: EvalTask) -> Config:
         load_agents_md=base_config.load_agents_md,
         load_skills=base_config.load_skills,
         prices=dict(base_config.prices),
+        fallback_models=list(base_config.fallback_models),
         config_path=base_config.config_path,
         token_budget_from_env=base_config.token_budget_from_env,
     )

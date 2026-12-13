@@ -280,6 +280,14 @@ class TraceRun:
         self.run_id = run_id
         self._step_counter = 0
 
+    def sync_step_counter(self) -> None:
+        """Continue step numbering after the last stored step (for resume)."""
+        row = self.db.conn.execute(
+            "SELECT COALESCE(MAX(n), 0) AS top FROM steps WHERE run_id = ?",
+            (self.run_id,),
+        ).fetchone()
+        self._step_counter = int(row["top"]) if row is not None else 0
+
     def update_metadata(self, **fields: Any) -> None:
         if not fields:
             return

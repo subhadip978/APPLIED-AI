@@ -7,6 +7,10 @@
 # Any OpenAI-compatible endpoint.
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
+# Tried in order when the primary model fails (e.g. 404 deprecated, 429 rate
+# limit). Same endpoint/key. Also settable via HARNESS_FALLBACK_MODELS env
+# (comma-separated) or a .env line. Empty = no fallback (old behaviour).
+fallback_models = []
 
 max_steps = 25
 token_budget = 200000
