@@ -84,13 +84,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a text file with numbered lines. Files longer than 2000 lines require start_line/end_line.",
+            "description": "Read a text file with numbered lines.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Path relative to the worktree root."},
-                    "start_line": {"type": "integer", "description": "1-based first line (inclusive)."},
-                    "end_line": {"type": "integer", "description": "1-based last line (inclusive)."},
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer"},
+                    "end_line": {"type": "integer"},
                 },
                 "required": ["path"],
             },
@@ -115,7 +115,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "edit_file",
-            "description": "Replace an exact, unique old_string with new_string and return a unified diff.",
+            "description": "Replace exact unique old_string with new_string; returns a diff.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -131,7 +131,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "bash",
-            "description": "Run a bash command in the worktree (300s timeout, minimal environment, no network unless enabled).",
+            "description": "Run a shell command in the worktree.",
             "parameters": {
                 "type": "object",
                 "properties": {"command": {"type": "string"}},
@@ -143,7 +143,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "verify",
-            "description": "Run the project's configured check command. Clears the dirty flag.",
+            "description": "Run the configured check command.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -151,7 +151,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "done",
-            "description": "Finish the task. Rejected unless the last verify passed, there are no unverified edits, and no protected path changed.",
+            "description": "Finish task. Needs passing verify, clean dirty, no protected changes.",
             "parameters": {
                 "type": "object",
                 "properties": {"summary": {"type": "string"}},
@@ -165,7 +165,7 @@ LOAD_SKILL_SCHEMA: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "load_skill",
-        "description": "Load the full SKILL.md instructions for a listed skill by name.",
+        "description": "Load a listed skill's full instructions by name.",
         "parameters": {
             "type": "object",
             "properties": {"name": {"type": "string"}},

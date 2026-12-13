@@ -37,6 +37,51 @@ def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     return len(json.dumps(messages, default=str)) // 4
 
 
+# History pruning (context editing): on long tasks the whole message list is
+# re-sent every turn, so a big early tool output is paid for again on every
+# later turn. When the estimated history passes PRUNE_TRIGGER_TOKENS, replace
+# older large tool results with a short placeholder. The full original output
+# stays in the trace; the model can re-run the tool if it needs it again.
+PRUNE_TRIGGER_TOKENS = 50000
+PRUNE_KEEP_RECENT = 6
+PRUNE_MIN_CHARS = 1000
+
+
+def _prune_old_tool_results(messages: list[dict[str, Any]]) -> int:
+    """Replace old large tool results with placeholders. Returns count pruned."""
+    if estimate_tokens(messages) < PRUNE_TRIGGER_TOKENS:
+        return 0
+    names: dict[str, str] = {}
+    for message in messages:
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") or {}
+            if call.get("id") and function.get("name"):
+                names[call["id"]] = function["name"]
+    tool_indexes = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    if len(tool_indexes) <= PRUNE_KEEP_RECENT:
+        return 0
+    cutoff = tool_indexes[-PRUNE_KEEP_RECENT]
+    pruned = 0
+    for i in tool_indexes:
+        if i >= cutoff:
+            continue
+        content = messages[i].get("content")
+        if not isinstance(content, str):
+            continue
+        if len(content) < PRUNE_MIN_CHARS or content.startswith("[older "):
+            continue
+        name = names.get(messages[i].get("tool_call_id", ""), "tool")
+        messages[i] = {
+            **messages[i],
+            "content": (
+                f"[older {name} output cleared to save tokens; "
+                "re-run the tool if you need it again]"
+            ),
+        }
+        pruned += 1
+    return pruned
+
+
 def _one_line(result: ToolResult, limit: int = 200) -> str:
     first = (result.output or "").strip().splitlines()
     text = first[0] if first else ""
@@ -186,6 +231,10 @@ def run_task(
                 tools,
                 out,
             )
+
+        pruned = _prune_old_tool_results(messages)
+        if pruned:
+            out(f"pruned {pruned} old tool results to save tokens")
 
         out(f"\n--- turn {steps + 1}/{step_limit} ---")
         t0 = time.perf_counter()
