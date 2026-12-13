@@ -27,6 +27,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
 
 # A TCP port nothing listens on. Proxy-aware clients fail fast against it.
 CLOSED_PROXY = "http://127.0.0.1:9"
@@ -157,14 +158,51 @@ def denied_reason(command: str) -> str | None:
 
 # [Sandboxing / Network Isolation] Uses kernel network namespaces (unshare -n) on POSIX
 # when available; otherwise falls back to policy-only deny-list + closed proxy mode.
+#
+# Merely finding the unshare binary is not enough: an unprivileged user often
+# cannot create a network namespace ("Operation not permitted"). So we probe
+# once by running a trivial command, cache the result, and fall back to the
+# deny-list when probing fails. Without the probe every bash command would
+# fail immediately on such hosts (seen on the InstaBox VM: 7 test failures).
+_unshare_prefix: list[str] | None = None
+_unshare_probed = False
+
+
+def _working_unshare_prefix(unshare: str) -> list[str] | None:
+    """Return a working unshare prefix, or None when namespaces are denied."""
+    global _unshare_prefix, _unshare_probed
+    if _unshare_probed:
+        return _unshare_prefix
+    _unshare_probed = True
+    attempts = [
+        [unshare, "-n", "--"],
+        [unshare, "--user", "--map-root-user", "-n", "--"],
+    ]
+    for prefix in attempts:
+        try:
+            result = subprocess.run([*prefix, "true"], capture_output=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            _unshare_prefix = prefix
+            return prefix
+    _unshare_prefix = None
+    return None
+
+
 def plan(argv: list[str], blocked: bool) -> tuple[list[str], str]:
     """Wrap argv for real isolation when possible; return (argv, mode)."""
     if not blocked:
         return argv, "allowed"
+    if os.name == "nt":
+        return argv, "deny-list"
     unshare = shutil.which("unshare")
-    if os.name != "nt" and unshare:
-        return [unshare, "-n", "--", *argv], "namespace"
-    return argv, "deny-list"
+    if not unshare:
+        return argv, "deny-list"
+    prefix = _working_unshare_prefix(unshare)
+    if prefix is None:
+        return argv, "deny-list"
+    return [*prefix, *argv], "namespace"
 
 
 # [Sandboxing / Network Policy] Points proxy variables at a closed port (127.0.0.1:9)
