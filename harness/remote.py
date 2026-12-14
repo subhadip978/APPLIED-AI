@@ -129,7 +129,12 @@ def run_remote(
                 stdin=config_text,
             )
 
-        env: dict[str, str] = {"PYTHONPATH": harness_dir}
+        env: dict[str, str] = {
+            "PYTHONPATH": harness_dir,
+            # The VM exec does not activate the venv; put it first on PATH
+            # so plain `python` in check_command resolves to the venv python.
+            "PATH": f"{harness_dir}/.venv/bin:/usr/local/bin:/usr/bin:/bin",
+        }
         if config.api_key:
             env["HARNESS_API_KEY"] = config.api_key
         argv = [f"{harness_dir}/.venv/bin/python", "-m", "harness", prompt]
