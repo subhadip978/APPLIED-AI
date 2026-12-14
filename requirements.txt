@@ -1,1 +1,2 @@
 openai>=1.40.0
+instabox-sdk>=0.4.0

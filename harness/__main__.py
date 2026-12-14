@@ -362,6 +362,52 @@ def _execute_and_finish(
     return rc
 
 
+def _run_remote_command(argv: list[str]) -> int:
+    """Run one task inside an InstaBox VM, controlled from this machine."""
+    parser = argparse.ArgumentParser(prog="python -m harness remote")
+    parser.add_argument("prompt", nargs="+", help="task description for the agent")
+    parser.add_argument("--config", default=None, help="path to local config.toml")
+    parser.add_argument("--machine", default="harness-box", help="InstaBox machine name or id")
+    parser.add_argument("--repo-url", default="", help="git URL to clone inside the VM")
+    parser.add_argument("--ref", default="", help="branch/tag/commit to check out after clone")
+    parser.add_argument("--repo-dir", default="", help="existing repo path inside the VM")
+    parser.add_argument(
+        "--harness-dir", default="/data/home/APPLIED-AI", help="harness checkout path inside the VM"
+    )
+    parser.add_argument("--timeout", type=int, default=600, help="VM exec timeout seconds (max 600)")
+    parser.add_argument("--upload-config", action="store_true", help="upload local config.toml to workspace")
+    parser.add_argument("--keep-running", action="store_true", help="do not pause the machine afterwards")
+    args = parser.parse_args(argv)
+    try:
+        config = load_config(args.config)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 2
+    repo_dir = args.repo_dir or args.harness_dir
+    config_text = ""
+    if (args.repo_url or args.upload_config) and config.config_path is not None:
+        config_text = config.config_path.read_text(encoding="utf-8")
+    from .remote import RemoteError, run_remote
+
+    try:
+        return run_remote(
+            prompt=" ".join(args.prompt),
+            config=config,
+            config_text=config_text,
+            machine_name=args.machine,
+            harness_dir=args.harness_dir,
+            repo_url=args.repo_url,
+            ref=args.ref,
+            repo_dir=repo_dir,
+            upload_config=args.upload_config,
+            timeout=args.timeout,
+            keep_running=args.keep_running,
+        )
+    except RemoteError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
 def _run_resume_command(argv: list[str]) -> int:
     """Continue an interrupted run from its trace steps in the same worktree."""
     parser = argparse.ArgumentParser(prog="python -m harness resume")
@@ -451,6 +497,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_eval_command(raw_argv[1:])
     if raw_argv and raw_argv[0] == "resume":
         return _run_resume_command(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "remote":
+        return _run_remote_command(raw_argv[1:])
 
     parser = argparse.ArgumentParser(
         prog="python -m harness",

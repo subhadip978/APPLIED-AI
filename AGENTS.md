@@ -11,6 +11,9 @@ Minimal agentic coding harness (`harness/`, Python 3.11+, stdlib + `openai` + `s
 - Trace:
   - `python -m harness trace --failed [--limit N]`
   - `python -m harness trace <run_id> [--full | --jsonl]`
+- Remote (agent runs inside an InstaBox VM, controlled from this machine):
+  - `python -m harness remote "<task>" [--repo-url URL --ref REF | --repo-dir /path/in/vm] [--keep-running]`
+  - Resume an interrupted run: `python -m harness resume <run_id>`
 - Eval:
   - `python -m harness eval validate`
   - `python -m harness eval [--k 3] [--only id,...] [--tag t] [--label text] [--no-agents-md] [--no-skills]`
