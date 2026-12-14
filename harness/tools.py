@@ -202,6 +202,9 @@ def _minimal_env() -> dict[str, str]:
     for name in list(env):
         if any(marker in name.upper() for marker in _SECRET_MARKERS):
             del env[name]
+    # Never write Python bytecode caches: a .pyc under tests/ would look
+    # like a protected-path change and make verify->done unwinnable.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
@@ -531,7 +534,6 @@ class Tools:
     # [Agent Loop / Verification Gate] Runs check_command, re-checks protected paths, and clears dirty.
     def verify(self) -> ToolResult:
         try:
-            violations = self.protected_violations()
             result = self._run_shell(
                 self.config.check_command, timeout=VERIFY_TIMEOUT, apply_network_policy=False
             )
@@ -540,6 +542,9 @@ class Tools:
         except OSError as exc:
             return self._err(f"could not run check_command: {exc}")
 
+        # Check protected paths after the run, so changes made by the check
+        # command itself are included in this verify verdict.
+        violations = self.protected_violations()
         self.dirty = False
         exit_code = result["exit_code"]
         passed = exit_code == 0 and not violations

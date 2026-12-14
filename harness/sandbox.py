@@ -49,6 +49,19 @@ def status_porcelain(root: Path) -> str:
     return git(root, "status", "--porcelain", check=False).stdout
 
 
+def _is_bytecode_cache(rel: str) -> bool:
+    """True for Python bytecode artifacts (__pycache__ dirs, .pyc/.pyo files).
+
+    These are generated caches, never source changes. Counting them as
+    protected-path changes makes verify/done fail in repos without a
+    __pycache__ gitignore rule, because every test run recreates them.
+    """
+    parts = rel.replace("\\", "/").split("/")
+    if "__pycache__" in parts:
+        return True
+    return rel.endswith((".pyc", ".pyo"))
+
+
 # [Sandboxing / Diff Inspection] Lists all tracked and untracked changes relative to rev.
 def changed_paths(root: Path, rev: str) -> list[str]:
     """Tracked changes vs rev plus untracked files (git itself excluded)."""
@@ -59,7 +72,7 @@ def changed_paths(root: Path, rev: str) -> list[str]:
     names.extend(line.strip() for line in staged.stdout.splitlines() if line.strip())
     untracked = git(root, "ls-files", "--others", "--exclude-standard", check=False)
     names.extend(line.strip() for line in untracked.stdout.splitlines() if line.strip())
-    return sorted(set(names))
+    return sorted(p for p in set(names) if not _is_bytecode_cache(p))
 
 
 def clone_repo(url_or_path: str, dest: Path) -> None:
