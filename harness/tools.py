@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import netpolicy, sandbox
+from . import codeintel, netpolicy, sandbox
 from .config import Config
 from .paths import (
     ToolError,
@@ -175,10 +175,60 @@ LOAD_SKILL_SCHEMA: dict[str, Any] = {
 }
 
 
-def tool_schemas(include_load_skill: bool = False) -> list[dict[str, Any]]:
+CODEINTEL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "repo_map",
+            "description": "Show ranked outline of important symbols per file. Optional query boosts matches.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "max_chars": {"type": "integer"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_symbol",
+            "description": "Find where a symbol is defined and/or referenced (file:line).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "kind": {"type": "string", "description": "any|definition|reference"},
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "related_files",
+            "description": "List files connected to a file by imports/shared symbols, ranked.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
+]
+
+
+def tool_schemas(
+    include_load_skill: bool = False, include_codeintel: bool = False
+) -> list[dict[str, Any]]:
+    schemas = list(TOOL_SCHEMAS)
     if include_load_skill:
-        return [*TOOL_SCHEMAS, LOAD_SKILL_SCHEMA]
-    return list(TOOL_SCHEMAS)
+        schemas.append(LOAD_SKILL_SCHEMA)
+    if include_codeintel:
+        schemas.extend(CODEINTEL_SCHEMAS)
+    return schemas
 
 
 def _truncate(text: str, limit: int = MAX_OUTPUT_LINES) -> tuple[str, bool]:
@@ -607,6 +657,53 @@ class Tools:
         self.summary = summary.strip()
         return self._ok(f"task complete: {self.summary}")
 
+    # [Code Intelligence] True when the worktree has supported source files.
+    # The loop only sends codeintel tool schemas when this is True, so tasks
+    # in repos without code pay no schema tokens for unused tools.
+    def codeintel_available(self) -> bool:
+        return codeintel.has_supported_files(self.root)
+
+    # [Code Intelligence / Repo Map] Ranked outline of important symbols,
+    # so the model can navigate without reading whole files blindly.
+    def repo_map(self, query: str = "", max_chars: int = 4000) -> ToolResult:
+        if not isinstance(query, str):
+            return self._err("query must be a string")
+        try:
+            limit = int(max_chars)
+        except (TypeError, ValueError):
+            return self._err("max_chars must be an integer")
+        limit = max(500, min(12000, limit))
+        if not self.codeintel_available():
+            return self._err("no supported source files (py/js/ts/html/css) in worktree")
+        text = codeintel.repo_map(self.root, query, limit)
+        return self._ok(text, chars=len(text))
+
+    # [Code Intelligence / Symbol Search] Exact definition/reference lines
+    # for one symbol name (AST-based for Python, extractor-based otherwise).
+    def find_symbol(self, name: str, kind: str = "any") -> ToolResult:
+        if not isinstance(name, str) or not name.strip() or any(c.isspace() for c in name.strip()):
+            return self._err("name must be a single symbol name")
+        if not isinstance(kind, str) or kind.strip().lower() not in ("any", "definition", "reference"):
+            return self._err("kind must be any, definition, or reference")
+        text = codeintel.find_symbol(self.root, name.strip(), kind.strip().lower())
+        if text.startswith("(no matches"):
+            return self._err(text)
+        return self._ok(text)
+
+    # [Code Intelligence / Related Files] Files connected to one file by
+    # imports or shared symbols, ranked by connection weight.
+    def related_files(self, path: str) -> ToolResult:
+        try:
+            resolved = resolve_path(self.root, path)
+            rel = relative_posix(self.root, resolved)
+            assert_readable(self.root, resolved, rel)
+        except ToolError as exc:
+            return self._err(str(exc))
+        text = codeintel.related_files(self.root, rel)
+        if text.startswith("(file not in index"):
+            return self._err(text)
+        return self._ok(text, path=rel)
+
     # [Tool Calling / Skills] Returns the full SKILL.md body for a discovered skill.
     def load_skill(self, name: str) -> ToolResult:
         if not self.config.load_skills:
@@ -634,6 +731,9 @@ class Tools:
             "bash": self.bash,
             "verify": self.verify,
             "done": self.done,
+            "repo_map": self.repo_map,
+            "find_symbol": self.find_symbol,
+            "related_files": self.related_files,
         }
         if self.config.load_skills:
             methods["load_skill"] = self.load_skill

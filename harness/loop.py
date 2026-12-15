@@ -344,7 +344,11 @@ def run_task(
         out(f"\n--- turn {steps + 1}/{step_limit} ---")
         t0 = time.perf_counter()
         include_load_skill = config.load_skills and bool(tools.skills)
-        schemas = tool_schemas(include_load_skill=include_load_skill)
+        include_codeintel = tools.codeintel_available()
+        schemas = tool_schemas(
+            include_load_skill=include_load_skill,
+            include_codeintel=include_codeintel,
+        )
         try:
             message, usage = llm.chat(messages, schemas)
         except LLMError as exc:
