@@ -32,6 +32,17 @@ class ConfigError(Exception):
 
 
 @dataclass
+class Provider:
+    """One model attempt: a model on an endpoint, with its own env-named key."""
+
+    name: str
+    base_url: str
+    model: str
+    api_key: str = ""
+    api_key_env: str = ""
+
+
+@dataclass
 class Config:
     base_url: str
     model: str
@@ -47,6 +58,7 @@ class Config:
     load_skills: bool = True
     prices: dict[str, tuple[float, float]] = field(default_factory=dict)
     fallback_models: list[str] = field(default_factory=list)
+    providers: list[Provider] = field(default_factory=list)
     config_path: Path | None = None
     token_budget_from_env: bool = False
 
@@ -122,7 +134,8 @@ def _load_dotenv(path: Path = Path(".env")) -> None:
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1]
-        if key in DOTENV_KEYS and key not in os.environ:
+        # Harness settings, plus any *_API_KEY name used by a provider entry.
+        if key not in os.environ and (key in DOTENV_KEYS or key.endswith("_API_KEY")):
             os.environ[key] = value
 
 
@@ -151,13 +164,11 @@ def load_config(
         if value:
             api_key = value
             break
-    if not api_key and require_api_key:
-        raise ConfigError(
-            "no API key in the environment; set HARNESS_API_KEY or OPENAI_API_KEY"
-        )
 
-    base_url = os.environ.get("HARNESS_BASE_URL") or raw.get("base_url")
-    model = os.environ.get("HARNESS_MODEL") or raw.get("model")
+    env_base_url = os.environ.get("HARNESS_BASE_URL")
+    env_model = os.environ.get("HARNESS_MODEL")
+    base_url = env_base_url or raw.get("base_url")
+    model = env_model or raw.get("model")
 
     budget_env = os.environ.get("HARNESS_TOKEN_BUDGET")
     if budget_env is not None:
@@ -188,6 +199,92 @@ def load_config(
             raise ConfigError("fallback_models must be a list of strings")
         fallback_models = [m.strip() for m in raw_fallbacks if m.strip()]
 
+    # Provider attempts, in order. An explicit `providers` list defines the
+    # order (one entry may also carry its own fallback_models on the same
+    # endpoint); top-level fallback_models are appended on the first
+    # provider's endpoint. Without `providers`, the legacy single-endpoint
+    # settings (base_url/model + fallback_models) synthesize the attempts.
+    # Each provider's key is read from the env var named by api_key_env
+    # (default HARNESS_API_KEY) - key values never appear in config files.
+    providers: list[Provider] = []
+    raw_providers = raw.get("providers")
+    if raw_providers:
+        if not isinstance(raw_providers, list):
+            raise ConfigError("providers must be a list of tables")
+        seen_names: set[str] = set()
+        for i, entry in enumerate(raw_providers):
+            if not isinstance(entry, dict):
+                raise ConfigError(f"providers[{i}] must be a table")
+            name = str(entry.get("name") or f"provider-{i + 1}").strip()
+            if not name or name in seen_names:
+                raise ConfigError(f"providers[{i}].name must be unique and non-empty")
+            seen_names.add(name)
+            p_base = _non_empty_str(entry.get("base_url"), f"providers[{i}].base_url")
+            p_model = _non_empty_str(entry.get("model"), f"providers[{i}].model")
+            p_key_env = str(entry.get("api_key_env") or "HARNESS_API_KEY").strip()
+            if not p_key_env.isidentifier():
+                raise ConfigError(f"providers[{i}].api_key_env is not a valid env name")
+            p_key = os.environ.get(p_key_env, "")
+            entry_models = [p_model]
+            entry_fallbacks = entry.get("fallback_models", [])
+            if not isinstance(entry_fallbacks, list) or not all(
+                isinstance(m, str) for m in entry_fallbacks
+            ):
+                raise ConfigError(f"providers[{i}].fallback_models must be a list of strings")
+            for extra in entry_fallbacks:
+                extra = extra.strip()
+                if extra and extra not in entry_models:
+                    entry_models.append(extra)
+            for entry_model in entry_models:
+                providers.append(
+                    Provider(
+                        name=name,
+                        base_url=p_base,
+                        model=entry_model,
+                        api_key=p_key,
+                        api_key_env=p_key_env,
+                    )
+                )
+        if env_base_url:
+            for provider in providers:
+                if provider.name == providers[0].name:
+                    provider.base_url = env_base_url
+        if env_model:
+            providers[0].model = env_model
+        first = providers[0]
+        for extra in fallback_models:
+            if all(p.model != extra or p.base_url != first.base_url for p in providers):
+                providers.append(
+                    Provider(
+                        name=first.name,
+                        base_url=first.base_url,
+                        model=extra,
+                        api_key=first.api_key,
+                        api_key_env=first.api_key_env,
+                    )
+                )
+        base_url = first.base_url
+        model = providers[0].model
+        api_key = first.api_key
+    else:
+        base_url = _non_empty_str(base_url, "base_url")
+        model = _non_empty_str(model, "model")
+        providers = [
+            Provider(name="primary", base_url=base_url, model=model,
+                     api_key=api_key, api_key_env="HARNESS_API_KEY")
+        ]
+        for extra in fallback_models:
+            if extra != model:
+                providers.append(
+                    Provider(name="primary", base_url=base_url, model=extra,
+                             api_key=api_key, api_key_env="HARNESS_API_KEY")
+                )
+    if require_api_key and not any(p.api_key for p in providers):
+        raise ConfigError(
+            "no API key in the environment; set HARNESS_API_KEY / OPENAI_API_KEY "
+            "or the api_key_env named by a provider (e.g. OPENROUTER_API_KEY)"
+        )
+
     return Config(
         base_url=_non_empty_str(base_url, "base_url"),
         model=_non_empty_str(model, "model"),
@@ -203,6 +300,7 @@ def load_config(
         load_skills=load_skills,
         prices=prices,
         fallback_models=fallback_models,
+        providers=providers,
         config_path=candidate.resolve(),
         token_budget_from_env=budget_from_env,
     )

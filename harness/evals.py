@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import sandbox
-from .config import Config, DEFAULT_PROTECTED_PATHS
+from .config import Config, DEFAULT_PROTECTED_PATHS, Provider
 from .instructions import build_instructions_context
 from .loop import Outcome, run_task
 from .paths import is_protected
@@ -195,6 +195,16 @@ def _task_config(base_config: Config, task: EvalTask) -> Config:
         load_skills=base_config.load_skills,
         prices=dict(base_config.prices),
         fallback_models=list(base_config.fallback_models),
+        providers=[
+            Provider(
+                name=p.name,
+                base_url=p.base_url,
+                model=p.model,
+                api_key=p.api_key,
+                api_key_env=p.api_key_env,
+            )
+            for p in base_config.providers
+        ],
         config_path=base_config.config_path,
         token_budget_from_env=base_config.token_budget_from_env,
     )

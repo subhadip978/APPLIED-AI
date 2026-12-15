@@ -137,6 +137,11 @@ def run_remote(
         }
         if config.api_key:
             env["HARNESS_API_KEY"] = config.api_key
+        # Pass each provider's key under its own env name, so multi-provider
+        # configs work inside the VM exactly as they do locally.
+        for provider in config.providers:
+            if provider.api_key and provider.api_key_env:
+                env[provider.api_key_env] = provider.api_key
         argv = [f"{harness_dir}/.venv/bin/python", "-m", "harness", prompt]
         out(f"[remote] running agent in {workspace} (timeout {timeout}s)")
         result = client.machines.exec(machine, argv, cwd=workspace, env=env, timeout=timeout)
