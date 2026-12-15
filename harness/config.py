@@ -22,6 +22,8 @@ DOTENV_KEYS = API_KEY_ENV_NAMES + (
     "HARNESS_MODEL",
     "HARNESS_TOKEN_BUDGET",
     "HARNESS_FALLBACK_MODELS",
+    # Used only by the local `remote` command when controlling a VM.
+    "INSTABOX_API_KEY",
 )
 
 

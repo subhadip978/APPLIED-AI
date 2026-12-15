@@ -4,7 +4,7 @@
 # A local .env file in this directory (git-ignored) may set those same
 # variables; real environment variables always win over .env values.
 # For `python -m harness remote ...` (run the agent inside an InstaBox VM
-# from this machine) also set INSTABOX_API_KEY in the environment here.
+# from this machine) also set INSTABOX_API_KEY here (env or .env line).
 
 # Any OpenAI-compatible endpoint.
 base_url = "https://api.openai.com/v1"
