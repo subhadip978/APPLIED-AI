@@ -47,17 +47,17 @@ def _run_install(command: str, repo: Path) -> int:
 
 
 def _print_header(config: Config, repo: Path, base: str, worktree: Path, branch: str) -> None:
+    # Short header only; full details (repo, base, protected paths) are in
+    # the trace DB and the final result block.
     print("=" * 72)
-    print("harness task")
-    print(f"  repo:      {repo}")
-    print(f"  worktree:  {worktree}")
-    print(f"  branch:    {branch}")
-    print(f"  base:      {base[:12]}")
-    print(f"  model:     {config.model} @ {config.base_url}")
-    print(f"  check:     {config.check_command}")
-    print(f"  protected: {', '.join(config.protected_paths)}")
-    print(f"  network:   {netpolicy.command_note(config.allow_network)}")
-    print(f"  limits:    {config.max_steps} steps, {config.token_budget} tokens")
+    print(f"harness task  branch: {branch}")
+    print(f"  worktree: {worktree}")
+    print(f"  model:    {config.model} @ {config.base_url}")
+    print(f"  check:    {config.check_command}")
+    print(
+        f"  network:  {netpolicy.command_note(config.allow_network)}"
+        f" | limits: {config.max_steps} steps, {config.token_budget} tokens"
+    )
     print("=" * 72)
 
 
